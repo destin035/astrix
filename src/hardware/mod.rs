@@ -1,4 +1,12 @@
 mod bison;
+mod igb;
+trait DmaMemory {
+    type Fault;
+    fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), Self::Fault>;
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), Self::Fault>;
+    fn source(&self, addr: u64, len: usize) -> Result<&[u8], Self::Fault>;
+}
+pub(crate) mod ethernet;
 mod riscv;
 pub(crate) use bison::BootImage;
 use std::{
@@ -28,6 +36,9 @@ pub(crate) struct Serial {
     published_input: AtomicU64,
 }
 impl Serial {
+    fn signal(&self) {
+        self.send(&[])
+    }
     pub fn send(&self, bytes: &[u8]) {
         let mut q = self.lines.lock().unwrap();
         let n = (4096 - q.rx.len()).min(bytes.len());
@@ -115,13 +126,16 @@ impl Serial {
 }
 pub(crate) struct Server {
     pub serial: Arc<Serial>,
+    pub ports: [Arc<ethernet::Jack>; 2],
     thread: Option<JoinHandle<()>>,
 }
 impl Server {
     pub fn new(image: Arc<BootImage>) -> io::Result<Self> {
         let serial = Arc::new(Serial::default());
-        let thread = bison::start(image, serial.clone())?;
+        let ports = std::array::from_fn(|_| ethernet::Jack::new(&serial));
+        let thread = bison::start(image, serial.clone(), ports.clone())?;
         Ok(Self {
+            ports,
             serial,
             thread: Some(thread),
         })

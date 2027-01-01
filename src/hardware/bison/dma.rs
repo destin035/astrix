@@ -43,3 +43,16 @@ impl<F: FnMut(u64, usize)> Dma<'_, F> {
         Ok(&mut self.ram[r])
     }
 }
+
+impl<F: FnMut(u64, usize)> crate::hardware::DmaMemory for Dma<'_, F> {
+    type Fault = AccessFault;
+    fn read(&self, a: u64, out: &mut [u8]) -> Result<(), AccessFault> {
+        self.read(a, out)
+    }
+    fn write(&mut self, a: u64, data: &[u8]) -> Result<(), AccessFault> {
+        self.write(a, data)
+    }
+    fn source(&self, a: u64, n: usize) -> Result<&[u8], AccessFault> {
+        self.source(a, n)
+    }
+}

@@ -22,6 +22,9 @@ Usage:
   astrix server create [--name <name>]
   astrix server list
   astrix server delete <name>
+  astrix port list
+  astrix port connect <port> <port>
+  astrix port disconnect <port>
   astrix console list
   astrix console <device>:<interface>";
 
@@ -40,6 +43,9 @@ enum Command<'a> {
     ServerCreate(Option<&'a str>),
     ServerList,
     ServerDelete(&'a str),
+    PortList,
+    PortConnect(&'a str, &'a str),
+    PortDisconnect(&'a str),
     ConsoleList,
     ConsoleConnect(&'a str),
 }
@@ -51,7 +57,11 @@ impl<'a> Command<'a> {
                 && !s.starts_with('-')
                 && !s.contains(|c: char| c == ':' || c.is_whitespace() || c.is_control())
         }
+        let port = |s: &str| s.split_once(':').is_some_and(|(d, i)| name(d) && name(i));
         match args {
+            ["port", "list"] => Some(Self::PortList),
+            ["port", "connect", a, b] if port(a) && port(b) => Some(Self::PortConnect(a, b)),
+            ["port", "disconnect", a] if port(a) => Some(Self::PortDisconnect(a)),
             ["start", options @ ..] => {
                 let mut foreground = false;
                 let mut firmware = None;

@@ -3,8 +3,11 @@ mod boot;
 mod bus;
 mod dma;
 mod emmc;
+use super::igb;
 mod layout;
 mod nvme;
+use super::ethernet::Jack;
+type Ports = [Arc<Jack>; 2];
 mod pcie;
 mod ram;
 mod sdhci;
@@ -64,7 +67,13 @@ struct Board {
     msip: bool,
 }
 impl Board {
-    fn new(mem: Ram, boot: Arc<BootImage>, mmc: emmc::Emmc, disk: nvme::Disk) -> Self {
+    fn new(
+        mem: Ram,
+        boot: Arc<BootImage>,
+        mmc: emmc::Emmc,
+        disk: nvme::Disk,
+        ports: Ports,
+    ) -> Self {
         Self {
             power_request: None,
             mem,
@@ -77,7 +86,7 @@ impl Board {
             uart: Uart::default(),
             drained_input: 0,
             aia: aia::Aia::default(),
-            pcie: pcie::Pcie::new(disk),
+            pcie: pcie::Pcie::new(disk, ports),
             started: Instant::now(),
             time_offset: 0,
             mtimecmp: u64::MAX,
@@ -134,17 +143,18 @@ impl Board {
 pub(super) fn start(
     image: Arc<BootImage>,
     serial: std::sync::Arc<Serial>,
+    ports: Ports,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let mem = Ram::new()?;
     let disk = nvme::Disk::new()?;
     std::thread::Builder::new()
         .name("bison-hart".into())
         .spawn(move || {
-            run(mem, image, &serial, disk);
+            run(mem, image, &serial, disk, ports);
             serial.close()
         })
 }
-fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial, disk: nvme::Disk) {
+fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial, disk: nvme::Disk, ports: Ports) {
     // Timer interrupts use real time. Linux's default per-thread timer slack
     // coalesces short waits by tens of microseconds. Tighten only this hart's
     // timer slack without busy-spinning or changing the virtual clock.
@@ -156,7 +166,7 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial, disk: nvme::Disk) {
     }
 
     let mmc = emmc::Emmc::new(boot.emmc.clone());
-    let mut board = Board::new(mem, boot, mmc, disk);
+    let mut board = Board::new(mem, boot, mmc, disk, ports.clone());
     loop {
         let Some(request) = execute(&mut board, serial) else {
             return;
@@ -176,11 +186,17 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial, disk: nvme::Disk) {
             pcie,
             ..
         } = board;
+        for p in &ports {
+            p.powered(false)
+        }
         mmc.reset();
         match request {
             PowerRequest::Reboot => {
                 mem.clear();
-                board = Board::new(mem, boot, mmc, pcie.nvme.disk);
+                for p in &ports {
+                    p.powered(true)
+                }
+                board = Board::new(mem, boot, mmc, pcie.nvme.disk, ports.clone());
             }
             PowerRequest::PowerOff => {
                 drop(mem);

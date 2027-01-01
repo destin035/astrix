@@ -10,6 +10,17 @@ struct Registry {
     firmware: firmware::Images,
 }
 impl Registry {
+    fn port(&self, n: &str) -> io::Result<&Arc<crate::hardware::ethernet::Jack>> {
+        n.rsplit_once(':')
+            .and_then(|(d, p)| {
+                self.servers.get(d)?.ports.get(match p {
+                    "eth0" => 0,
+                    "eth1" => 1,
+                    _ => return None,
+                })
+            })
+            .ok_or_else(|| io::Error::other("port not found"))
+    }
     fn create(&mut self, name: Option<&str>) -> io::Result<String> {
         let name = match name {
             Some(n) => n.to_owned(),
@@ -264,8 +275,41 @@ fn handle(mut stream: UnixStream, stop: &SyncSender<UnixStream>, registry: &Mute
             };
             Ok(reg.servers.keys().map(|k| format!("{k}{suffix}")).collect())
         }
+        Some(Action::PortList) => Ok(registry
+            .lock()
+            .unwrap()
+            .servers
+            .keys()
+            .map(|n| format!("{n}:eth0\n{n}:eth1\n"))
+            .collect()),
+        Some(Action::PortDisconnect(n)) => {
+            let reg = registry.lock().unwrap();
+            reg.port(n).and_then(|p| {
+                if p.disconnect() {
+                    Ok(String::new())
+                } else {
+                    Err(io::Error::other("port is not connected"))
+                }
+            })
+        }
+        Some(Action::PortConnect(a, b)) => {
+            let reg = registry.lock().unwrap();
+            reg.port(a)
+                .and_then(|x| {
+                    reg.port(b)
+                        .and_then(|y| crate::hardware::ethernet::Jack::connect(x, y))
+                })
+                .map(|_| String::new())
+        }
         Some(Action::ServerDelete(n)) => {
-            let s = registry.lock().unwrap().servers.remove(n);
+            let mut reg = registry.lock().unwrap();
+            let s = reg.servers.remove(n);
+            if let Some(s) = &s {
+                for p in &s.ports {
+                    p.disconnect();
+                }
+            }
+            drop(reg);
             s.map(|_| String::new())
                 .ok_or_else(|| io::Error::other("server not found"))
         }
