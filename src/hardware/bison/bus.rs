@@ -1,0 +1,249 @@
+use super::*;
+impl Uart {
+    pub(super) fn capacity(&self) -> usize {
+        if self.fifo & 1 != 0 { 16 } else { 1 }
+    }
+    pub(super) fn rearm_rx(&mut self) {
+        self.timeout_at = if self.fifo & 1 == 0 || self.rx.is_empty() {
+            None
+        } else {
+            let divisor = u16::from_le_bytes([self.dll, self.dlm]).max(1) as u64;
+            let bits = 1
+                + 5
+                + (self.lcr & 3) as u64
+                + if self.lcr & 4 == 0 { 1 } else { 2 }
+                + u64::from(self.lcr & 8 != 0);
+            Some(
+                Instant::now()
+                    + Duration::from_nanos((bits * 4 * 1_000_000_000 * divisor).div_ceil(115200)),
+            )
+        }
+    }
+    fn modem(&self) -> u8 {
+        if self.mcr & 16 == 0 {
+            0xb0
+        } else {
+            ((self.mcr & 2) << 3) | ((self.mcr & 1) << 5) | ((self.mcr & 12) << 4)
+        }
+    }
+
+    pub(super) fn iir(&self) -> u8 {
+        (if self.fifo & 1 != 0 { 0xc0 } else { 0 })
+            | if self.overrun && self.ier & 4 != 0 {
+                6
+            } else if self.ier & 1 != 0 && self.rx.len() >= [1, 4, 8, 14][(self.fifo >> 6) as usize]
+            {
+                4
+            } else if self.ier & 1 != 0 && self.timeout_at.is_some_and(|t| Instant::now() >= t) {
+                12
+            } else if self.thre && self.ier & 2 != 0 {
+                2
+            } else if self.ier & 8 != 0 && self.modem_delta != 0 {
+                0
+            } else {
+                1
+            }
+    }
+    fn read(&mut self, n: u64) -> u8 {
+        match n {
+            0 if self.lcr & 128 != 0 => self.dll,
+            1 if self.lcr & 128 != 0 => self.dlm,
+            0 => {
+                let x = self.rx.pop_front().unwrap_or(0);
+                self.rearm_rx();
+                x
+            }
+            1 => self.ier,
+            2 => {
+                let v = self.iir();
+                if v & 15 == 2 {
+                    self.thre = false
+                }
+                v
+            }
+            3 => self.lcr,
+            4 => self.mcr,
+            5 => {
+                let v = 0x60 | u8::from(!self.rx.is_empty()) | (u8::from(self.overrun) << 1);
+                self.overrun = false;
+                v
+            }
+            6 => self.modem() | std::mem::take(&mut self.modem_delta),
+            7 => self.scr,
+            _ => 0,
+        }
+    }
+    fn write(&mut self, n: u64, v: u8) {
+        match n {
+            0 if self.lcr & 128 != 0 => self.dll = v,
+            1 if self.lcr & 128 != 0 => self.dlm = v,
+            0 => {
+                if self.mcr & 16 != 0 {
+                    if self.rx.len() < self.capacity() {
+                        self.rx.push_back(v);
+                        self.rearm_rx()
+                    } else {
+                        self.overrun = true
+                    }
+                } else {
+                    self.tx.push(v)
+                }
+                self.thre = true;
+            }
+            1 => {
+                if self.ier & 2 == 0 && v & 2 != 0 {
+                    self.thre = true
+                }
+                self.ier = v & 15
+            }
+            2 => {
+                let toggle = (self.fifo ^ v) & 1 != 0;
+                self.fifo = if v & 1 == 0 { 0 } else { v & 0xc1 };
+                if v & 2 != 0 || toggle {
+                    self.rx.clear();
+                    self.rearm_rx()
+                }
+            }
+            3 => self.lcr = v,
+            4 => {
+                let before = self.modem();
+                self.mcr = v & 31;
+                let after = self.modem();
+                self.modem_delta |= ((before ^ after) >> 4) & 0xb;
+                self.modem_delta |= (before & !after & 64) >> 4;
+            }
+            7 => self.scr = v,
+            _ => {}
+        }
+    }
+}
+impl Plic {
+    pub(super) fn irq(&self, c: usize) -> bool {
+        self.pending
+            && !self.claimed
+            && self.priority > self.threshold[c]
+            && self.enabled[c] & 2 != 0
+    }
+    fn read(&mut self, o: u64) -> u32 {
+        match o {
+            4 => self.priority,
+            0x1000 => u32::from(self.pending) << 1,
+            0x2000 => self.enabled[0],
+            0x2080 => self.enabled[1],
+            0x200000 => self.threshold[0],
+            0x201000 => self.threshold[1],
+            0x200004 | 0x201004 => {
+                let c = ((o - 0x200004) >> 12) as usize;
+                if self.pending && !self.claimed && self.enabled[c] & 2 != 0 && self.priority != 0 {
+                    self.pending = false;
+                    self.claimed = true;
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+    fn write(&mut self, o: u64, v: u32) {
+        match o {
+            4 => self.priority = v & 7,
+            0x2000 => self.enabled[0] = v & 2,
+            0x2080 => self.enabled[1] = v & 2,
+            0x200000 => self.threshold[0] = v & 7,
+            0x201000 => self.threshold[1] = v & 7,
+            0x200004 | 0x201004 => {
+                let c = ((o - 0x200004) >> 12) as usize;
+                if v == 1 && self.enabled[c] & 2 != 0 {
+                    self.claimed = false
+                }
+            }
+            _ => {}
+        }
+    }
+}
+#[inline]
+fn peek(bytes: &[u8], i: usize, n: u8) -> Option<u64> {
+    Some(match n {
+        1 => *bytes.get(i)? as u64,
+        2 => u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?) as u64,
+        4 => u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?) as u64,
+        8 => u64::from_le_bytes(bytes.get(i..i + 8)?.try_into().ok()?),
+        _ => return None,
+    })
+}
+impl Board {
+    #[inline]
+    pub(super) fn load(&mut self, a: u64, n: u8) -> Option<u64> {
+        let i = a.wrapping_sub(RAM);
+        if i < RAM_SIZE as u64 {
+            return peek(&self.mem, i as usize, n);
+        }
+        if (ROM..ROM + 32).contains(&a) {
+            let i = (a - ROM) as usize;
+            if i + (n as usize) > 32 {
+                return None;
+            }
+            let mut b = 0;
+            for j in 0..n as usize {
+                b |= u64::from(((RESET[(i + j) / 4] >> (((i + j) % 4) * 8)) & 255) as u8) << (j * 8)
+            }
+            return Some(b);
+        }
+        if (FDT..FDT + DTB.len() as u64).contains(&a) {
+            return peek(DTB, (a - FDT) as usize, n);
+        }
+        Some(match a {
+            0x10000000..=0x10000007 if n == 1 => u64::from(self.uart.read(a - 0x10000000)),
+            0xc000000..=0xfffffff if n == 4 => u64::from(self.plic.read(a - 0xc000000)),
+            0x2000000 if n == 4 => u64::from(self.msip),
+            0x2004000 | 0x2004004 | 0x200bff8 | 0x200bffc if n == 4 || (n == 8 && a & 7 == 0) => {
+                let v = if a & 0xffff < 0xbff8 {
+                    self.mtimecmp
+                } else {
+                    self.time()
+                };
+                if n == 8 {
+                    v
+                } else {
+                    (v >> ((a & 4) * 8)) & 0xffff_ffff
+                }
+            }
+            _ => return None,
+        })
+    }
+    #[inline]
+    pub(super) fn store(&mut self, a: u64, n: u8, v: u64) -> Option<()> {
+        let i = a.wrapping_sub(RAM);
+        if i < RAM_SIZE as u64 {
+            let i = i as usize;
+            let b = v.to_le_bytes();
+            self.mem
+                .get_mut(i..i + n as usize)?
+                .copy_from_slice(&b[..n as usize]);
+            return Some(());
+        }
+        match a {
+            0x10000000..=0x10000007 if n == 1 => self.uart.write(a - 0x10000000, v as u8),
+            0xc000000..=0xfffffff if n == 4 => self.plic.write(a - 0xc000000, v as u32),
+            0x2000000 if n == 4 => self.msip = v & 1 != 0,
+            0x2004000 | 0x2004004 | 0x200bff8 | 0x200bffc if n == 4 || (n == 8 && a & 7 == 0) => {
+                let timer = a & 0xffff >= 0xbff8;
+                let old = if timer { self.time() } else { self.mtimecmp };
+                let shift = (a & 4) * 8;
+                let v = if n == 8 {
+                    v
+                } else {
+                    (old & !(0xffff_ffffu64 << shift)) | ((v & 0xffff_ffff) << shift)
+                };
+                if timer {
+                    self.time_offset = self.time_offset.wrapping_add(v.wrapping_sub(self.time()))
+                } else {
+                    self.mtimecmp = v
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}

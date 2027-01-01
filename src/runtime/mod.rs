@@ -1,4 +1,45 @@
+mod console;
 mod endpoint;
+use crate::hardware::{RamImage, Server};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+struct Registry {
+    servers: BTreeMap<String, Server>,
+    sequence: u64,
+    image: Option<Arc<RamImage>>,
+}
+impl Registry {
+    fn create(&mut self, name: Option<&str>) -> io::Result<String> {
+        let name = match name {
+            Some(n) => n.to_owned(),
+            None => loop {
+                let n = self.sequence;
+                self.sequence += 1;
+                let suggestion = format!(
+                    "{}-{}{}",
+                    ["quiet", "brisk", "mellow", "keen"][(n / 4 % 4) as usize],
+                    ["cedar", "maple", "willow", "birch"][(n % 4) as usize],
+                    if n < 16 {
+                        String::new()
+                    } else {
+                        (n / 16).to_string()
+                    }
+                );
+                if !self.servers.contains_key(&suggestion) {
+                    break suggestion;
+                }
+            },
+        };
+        if self.servers.contains_key(&name) {
+            return Err(io::Error::other("server already exists"));
+        }
+        let image = self.image.clone().ok_or_else(|| {
+            io::Error::other("start Astrix with a firmware package containing host.boot")
+        })?;
+        self.servers.insert(name.clone(), Server::new(image)?);
+        Ok(name + "\n")
+    }
+}
 
 use crate::{Command as Action, firmware};
 use endpoint::Endpoint;
@@ -86,17 +127,6 @@ pub(super) fn start(package: Option<&Path>) -> io::Result<()> {
     }
 }
 
-fn read_message(stream: &UnixStream) -> io::Result<String> {
-    let mut message = String::new();
-    stream
-        .take(MAX_MESSAGE as u64 + 1)
-        .read_to_string(&mut message)?;
-    if message.len() > MAX_MESSAGE {
-        return Err(io::Error::other("control message too long"));
-    }
-    Ok(message)
-}
-
 fn set_timeouts(stream: &UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))
@@ -119,12 +149,24 @@ pub(super) fn request(args: &[&str], status: bool) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     set_timeouts(&stream)?;
-    stream.write_all(body.as_bytes())?;
+    writeln!(stream, "{body}")?;
+    if matches!(args,["console",name] if *name!="list") {
+        return console::client(stream);
+    }
     stream.shutdown(Shutdown::Write)?;
-    let response = read_message(&stream)?;
-    match response.split_once('\n') {
-        Some(("ok", output)) => io::stdout().lock().write_all(output.as_bytes()),
-        Some(("error", message)) => Err(io::Error::other(message)),
+    let mut response = BufReader::new(stream);
+    let mut status = String::new();
+    response.read_line(&mut status)?;
+    match status.as_str() {
+        "ok\n" => {
+            io::copy(&mut response, &mut io::stdout().lock())?;
+            Ok(())
+        }
+        "error\n" => {
+            let mut msg = String::new();
+            response.take(MAX_MESSAGE as u64).read_to_string(&mut msg)?;
+            Err(io::Error::other(msg))
+        }
         _ => Err(io::Error::other("invalid service response")),
     }
 }
@@ -144,40 +186,93 @@ extern "C" fn stop_listening(_: i32) {
     }
 }
 
-fn handle(stream: UnixStream, stop: &SyncSender<UnixStream>, _images: &firmware::Images) {
+fn handle(mut stream: UnixStream, stop: &SyncSender<UnixStream>, registry: &Mutex<Registry>) {
     if set_timeouts(&stream).is_err() {
         return;
     }
-    let message = match read_message(&stream) {
-        Ok(body) => body,
-        Err(_) => return,
+    let mut message = Vec::new();
+    loop {
+        let mut byte = [0];
+        if stream.read_exact(&mut byte).is_err() {
+            return;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if message.len() == MAX_MESSAGE {
+            return reply(stream, "error\ncommand too long");
+        }
+        message.push(byte[0]);
+    }
+    let Ok(message) = std::str::from_utf8(&message) else {
+        return reply(stream, "error\ninvalid UTF-8");
     };
     let Some(body) = message.strip_prefix(CONTROL_PREFIX) else {
         return reply(stream, "error\ninvalid control request");
     };
     let args: Vec<_> = body.split(' ').collect();
-    let response = match Action::parse(&args) {
-        Some(Action::Stop) => {
-            match stop.try_send(stream) {
-                Ok(()) => stop_listening(0),
-                Err(mpsc::TrySendError::Full(s) | mpsc::TrySendError::Disconnected(s)) => {
-                    reply(s, "error\nAstrix is stopping")
-                }
+    let action = Action::parse(&args);
+    if matches!(action, Some(Action::Stop)) {
+        match stop.try_send(stream) {
+            Ok(()) => stop_listening(0),
+            Err(mpsc::TrySendError::Full(s) | mpsc::TrySendError::Disconnected(s)) => {
+                reply(s, "error\nAstrix is stopping")
             }
-            return;
+        };
+        return;
+    }
+    if let Some(Action::ConsoleConnect(name)) = action {
+        let port = name.strip_suffix(":host").and_then(|name| {
+            registry
+                .lock()
+                .unwrap()
+                .servers
+                .get(name)
+                .map(|s| s.serial.clone())
+        });
+        if let Some(port) = port {
+            let _ = console::serve(stream, port);
+        } else {
+            reply(stream, "error\nconsole not found")
         }
-        Some(Action::Status) => "ok\nRunning\n",
-        Some(Action::ServerList | Action::ConsoleList) => "ok\n",
-        Some(Action::ServerCreate(_)) => "error\nserver create is not implemented yet",
-        Some(Action::ServerDelete(_)) => "error\nserver delete is not implemented yet",
-        Some(Action::ConsoleConnect(_)) => "error\nconsole connections are not implemented yet",
-        _ => "error\ninvalid control request",
+        return;
+    }
+    let response = match action {
+        Some(Action::Status) => Ok("Running\n".into()),
+        Some(Action::ServerCreate(n)) => registry.lock().unwrap().create(n),
+        Some(Action::ServerList | Action::ConsoleList) => {
+            let reg = registry.lock().unwrap();
+            let suffix = if matches!(action, Some(Action::ConsoleList)) {
+                ":host\n"
+            } else {
+                "\n"
+            };
+            Ok(reg.servers.keys().map(|k| format!("{k}{suffix}")).collect())
+        }
+        Some(Action::ServerDelete(n)) => {
+            let s = registry.lock().unwrap().servers.remove(n);
+            s.map(|_| String::new())
+                .ok_or_else(|| io::Error::other("server not found"))
+        }
+        _ => Err(io::Error::other("invalid control request")),
     };
-    reply(stream, response);
+    match response {
+        Ok(body) => reply(stream, &format!("ok\n{body}")),
+        Err(e) => reply(stream, &format!("error\n{e}")),
+    }
 }
 
 pub(super) fn serve(package: Option<&Path>) -> io::Result<()> {
-    let images = Arc::new(package.map(firmware::load).transpose()?.unwrap_or_default());
+    let mut images = package.map(firmware::load).transpose()?.unwrap_or_default();
+    let registry = Arc::new(Mutex::new(Registry {
+        servers: BTreeMap::new(),
+        sequence: 0,
+        image: images
+            .remove("host.boot")
+            .map(|bytes| RamImage::new(&bytes).map(Arc::new))
+            .transpose()?,
+    }));
+    drop(images);
     let endpoint = Endpoint::bind()?;
     let (stop_tx, stop_rx) = mpsc::sync_channel(1);
     let clients = Arc::new(());
@@ -207,18 +302,19 @@ pub(super) fn serve(package: Option<&Path>) -> io::Result<()> {
                 continue;
             }
             let stop_tx = stop_tx.clone();
-            let images = Arc::clone(&images);
+            let registry = Arc::clone(&registry);
             let permit = Arc::clone(&clients);
             // A stalled client never holds up accept, status or stop. Each
             // short-lived control connection permits just one bounded request.
             thread::Builder::new().spawn(move || {
                 let _permit = permit;
-                handle(stream, &stop_tx, &images);
+                handle(stream, &stop_tx, &registry);
             })?;
         }
         Ok(())
     })();
     LISTEN_FD.store(-1, Ordering::SeqCst);
+    registry.lock().unwrap().servers.clear();
     drop(endpoint);
     if let Ok(stream) = stop_rx.try_recv() {
         reply(stream, "ok\nAstrix stopped.\n");

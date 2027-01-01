@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod firmware;
 #[cfg(target_os = "linux")]
+mod hardware;
+#[cfg(target_os = "linux")]
 mod runtime;
 
 #[cfg(not(target_os = "linux"))]

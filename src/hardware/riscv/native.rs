@@ -1,0 +1,1329 @@
+#![cfg(target_arch = "x86_64")]
+use super::{Bus, cpu::Hart, decode::Ins};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    fs::File,
+    os::fd::{AsRawFd, FromRawFd},
+    ptr::NonNull,
+};
+const SIZE: usize = 4 << 20;
+const TLB: usize = 1 << 16;
+const LOOK: usize = 1 << 13;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Page {
+    tag: u64,
+    bias: u64,
+}
+const EMPTY: Page = Page { tag: 0, bias: 0 };
+fn pages(translated: bool) -> Box<[Page]> {
+    let len = if translated { TLB } else { 0 };
+    // Page consists exclusively of integer fields. All-zero is the invalid
+    // sentinel; the allocator may leave untouched pages physically unbacked.
+    unsafe { Box::<[Page]>::new_zeroed_slice(len).assume_init() }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Entry {
+    tag: u64,
+    code: u64,
+}
+const MISS: Entry = Entry {
+    tag: u64::MAX,
+    code: 0,
+};
+#[repr(C)]
+struct Context {
+    x: *mut u64,
+    ram_bias: u64,
+    ram_base: u64,
+    ram_last: u64,
+    read: *const Page,
+    write: *const Page,
+    lookup: *const Entry,
+    remaining: i64,
+    reason: u64,
+    reservation: u64,
+    reservation_size: u64,
+    fp: *mut u64,
+    mxcsr: u32,
+    saved: u32,
+    flags: u32,
+    dirty: u32,
+}
+const X: i32 = std::mem::offset_of!(Context, x) as i32;
+const BIAS: i32 = std::mem::offset_of!(Context, ram_bias) as i32;
+const BASE: i32 = std::mem::offset_of!(Context, ram_base) as i32;
+const LAST: i32 = std::mem::offset_of!(Context, ram_last) as i32;
+const READ: i32 = std::mem::offset_of!(Context, read) as i32;
+const WRITE: i32 = std::mem::offset_of!(Context, write) as i32;
+const LOOKUP: i32 = std::mem::offset_of!(Context, lookup) as i32;
+const REM: i32 = std::mem::offset_of!(Context, remaining) as i32;
+const WHY: i32 = std::mem::offset_of!(Context, reason) as i32;
+const RES: i32 = std::mem::offset_of!(Context, reservation) as i32;
+const RSZ: i32 = std::mem::offset_of!(Context, reservation_size) as i32;
+const FP: i32 = std::mem::offset_of!(Context, fp) as i32;
+const MXCSR: i32 = std::mem::offset_of!(Context, mxcsr) as i32;
+const SAVED: i32 = std::mem::offset_of!(Context, saved) as i32;
+const FLAGS: i32 = std::mem::offset_of!(Context, flags) as i32;
+const DIRTY: i32 = std::mem::offset_of!(Context, dirty) as i32;
+unsafe extern "C" {
+    fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+    -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+}
+struct Code {
+    w: NonNull<u8>,
+    x: NonNull<u8>,
+    len: usize,
+}
+impl Code {
+    fn new() -> Option<Self> {
+        let fd = unsafe { memfd_create(c"astrix-native".as_ptr(), 1) };
+        if fd < 0 {
+            return None;
+        }
+        let f = unsafe { File::from_raw_fd(fd) };
+        f.set_len(SIZE as u64).ok()?;
+        let map = |prot| unsafe { mmap(std::ptr::null_mut(), SIZE, prot, 1, f.as_raw_fd(), 0) };
+        let w = map(3);
+        if w as isize == -1 {
+            return None;
+        }
+        let x = map(5);
+        if x as isize == -1 {
+            unsafe { munmap(w, SIZE) };
+            return None;
+        }
+        Some(Self {
+            w: NonNull::new(w.cast())?,
+            x: NonNull::new(x.cast())?,
+            len: 0,
+        })
+    }
+    fn addr(&self, n: usize) -> u64 {
+        (unsafe { self.x.as_ptr().add(n) }) as u64
+    }
+    fn append(&mut self, b: &[u8]) -> usize {
+        let at = self.len;
+        assert!(at + b.len() <= SIZE);
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.w.as_ptr().add(at), b.len()) };
+        self.len += b.len();
+        at
+    }
+    fn patch(&mut self, at: usize, target: usize) {
+        let v = (target as i64 - at as i64 - 4) as i32;
+        assert!(at + 4 <= self.len);
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), self.w.as_ptr().add(at), 4)
+        }
+    }
+}
+impl Drop for Code {
+    fn drop(&mut self) {
+        unsafe {
+            munmap(self.w.as_ptr().cast(), SIZE);
+            munmap(self.x.as_ptr().cast(), SIZE);
+        }
+    }
+}
+// Each instance owns its JIT and executes/mutates it only on its hart thread.
+unsafe impl Send for Code {}
+const A: u8 = 0;
+const C: u8 = 1;
+const D: u8 = 2;
+const BX: u8 = 3;
+const BP: u8 = 5;
+const SI: u8 = 6;
+const DI: u8 = 7;
+const R8: u8 = 8;
+const R9: u8 = 9;
+const R10: u8 = 10;
+const R11: u8 = 11;
+const R12: u8 = 12;
+const BUD: u8 = 13;
+const G: u8 = 14;
+const CT: u8 = 15;
+// Global register mapping persists across translated blocks, including calls.
+const MAP: [(u8, u8); 9] = [
+    (5, BX),
+    (6, BP),
+    (7, R12),
+    (10, R8),
+    (11, R9),
+    (12, R10),
+    (13, R11),
+    (14, SI),
+    (15, DI),
+];
+fn lookup_index(pc: u64) -> usize {
+    (((pc >> 1) ^ (pc >> 14)) as usize) & (LOOK - 1)
+}
+fn mapped(n: u8) -> Option<u8> {
+    MAP.iter().find(|(g, _)| *g == n).map(|(_, r)| *r)
+}
+#[derive(Default)]
+struct E {
+    v: Vec<u8>,
+}
+impl E {
+    fn b(&mut self, x: u8) {
+        self.v.push(x)
+    }
+    fn d(&mut self, x: i32) {
+        self.v.extend(x.to_le_bytes())
+    }
+    fn q(&mut self, x: u64) {
+        self.v.extend(x.to_le_bytes())
+    }
+    fn rex(&mut self, w: bool, r: u8, x: u8, m: u8) {
+        let b = 0x40 | ((w as u8) << 3) | ((r >> 3) << 2) | ((x >> 3) << 1) | (m >> 3);
+        if b != 0x40 {
+            self.b(b)
+        }
+    }
+    fn rr(&mut self, w: bool, op: u8, d: u8, s: u8) {
+        self.rex(w, s, 0, d);
+        self.b(op);
+        self.b(0xc0 | ((s & 7) << 3) | (d & 7));
+    }
+    fn rr2(&mut self, w: bool, op: u8, d: u8, s: u8) {
+        self.rex(w, d, 0, s);
+        self.b(0x0f);
+        self.b(op);
+        self.b(0xc0 | ((d & 7) << 3) | (s & 7));
+    }
+    fn mem(&mut self, w: bool, op: &[u8], r: u8, b: u8, off: i32) {
+        self.rex(w, r, 0, b);
+        self.v.extend(op);
+        let mode = if off == 0 && b & 7 != 5 {
+            0
+        } else if i8::try_from(off).is_ok() {
+            0x40
+        } else {
+            0x80
+        };
+        self.b(mode | ((r & 7) << 3) | (b & 7));
+        if b & 7 == 4 {
+            self.b(0x24);
+        }
+        if mode == 0x40 {
+            self.b(off as u8)
+        } else if mode == 0x80 {
+            self.d(off)
+        }
+    }
+    fn mov(&mut self, d: u8, s: u8) {
+        if d != s {
+            self.rr(true, 0x89, d, s)
+        }
+    }
+    fn load(&mut self, d: u8, b: u8, off: i32) {
+        self.mem(true, &[0x8b], d, b, off)
+    }
+    fn save(&mut self, b: u8, off: i32, s: u8) {
+        self.mem(true, &[0x89], s, b, off)
+    }
+    fn imm(&mut self, d: u8, v: u64) {
+        if v <= u32::MAX as u64 {
+            self.rex(false, 0, 0, d);
+            self.b(0xb8 | (d & 7));
+            self.d(v as i32)
+        } else if v as i64 == v as i32 as i64 {
+            self.rex(true, 0, 0, d);
+            self.b(0xc7);
+            self.b(0xc0 | (d & 7));
+            self.d(v as i32)
+        } else {
+            self.rex(true, 0, 0, d);
+            self.b(0xb8 | (d & 7));
+            self.q(v)
+        }
+    }
+    fn alu_i(&mut self, w: bool, r: u8, k: u8, v: i32) {
+        if v == 0 && matches!(k, 0 | 5 | 6) {
+            return;
+        }
+        self.rex(w, 0, 0, r);
+        if i8::try_from(v).is_ok() {
+            self.b(0x83);
+            self.b(0xc0 | (k << 3) | (r & 7));
+            self.b(v as u8)
+        } else {
+            self.b(0x81);
+            self.b(0xc0 | (k << 3) | (r & 7));
+            self.d(v)
+        }
+    }
+    fn shift(&mut self, w: bool, r: u8, k: u8, n: u8) {
+        if n == 0 {
+            return;
+        }
+        self.rex(w, 0, 0, r);
+        self.b(0xc1);
+        self.b(0xc0 | (k << 3) | (r & 7));
+        self.b(n)
+    }
+    fn shift_cl(&mut self, w: bool, r: u8, k: u8) {
+        self.rex(w, 0, 0, r);
+        self.b(0xd3);
+        self.b(0xc0 | (k << 3) | (r & 7))
+    }
+    fn set(&mut self, r: u8, c: u8) {
+        self.b(0x40 | (r >> 3));
+        self.v.extend([0x0f, 0x90 | c, 0xc0 | (r & 7)]);
+        self.b(0x40 | ((r >> 3) << 2) | (r >> 3));
+        self.v.extend([0x0f, 0xb6, 0xc0 | ((r & 7) << 3) | (r & 7)])
+    }
+    fn j(&mut self, cond: Option<u8>) -> usize {
+        match cond {
+            Some(c) => self.v.extend([0x0f, 0x80 | c]),
+            None => self.b(0xe9),
+        }
+        let at = self.v.len();
+        self.d(0);
+        at
+    }
+    fn patch(&mut self, at: usize, to: usize) {
+        self.v[at..at + 4].copy_from_slice(&((to as i64 - at as i64 - 4) as i32).to_le_bytes())
+    }
+    fn here(&mut self, at: usize) {
+        self.patch(at, self.v.len())
+    }
+    fn get(&mut self, g: u8, tmp: u8) -> u8 {
+        if g == 0 {
+            self.rr(false, 0x31, tmp, tmp);
+            tmp
+        } else if let Some(r) = mapped(g) {
+            r
+        } else {
+            self.load(tmp, G, g as i32 * 8);
+            tmp
+        }
+    }
+    fn put(&mut self, g: u8, r: u8) {
+        if g != 0 {
+            if let Some(d) = mapped(g) {
+                self.mov(d, r)
+            } else {
+                self.save(G, g as i32 * 8, r)
+            }
+        }
+    }
+    fn finish(&mut self, ops: i32) {
+        self.alu_i(true, BUD, 5, ops)
+    }
+    fn fail(&mut self, pc: u64, done: i32, reason: u32) -> usize {
+        self.finish(done);
+        self.imm(A, reason as u64);
+        self.save(CT, WHY, A);
+        self.imm(A, pc);
+        self.j(None)
+    }
+    fn push(&mut self, r: u8) {
+        if r >= 8 {
+            self.b(0x41)
+        }
+        self.b(0x50 | (r & 7))
+    }
+    fn pop(&mut self, r: u8) {
+        if r >= 8 {
+            self.b(0x41)
+        }
+        self.b(0x58 | (r & 7))
+    }
+}
+struct Trampoline {
+    enter: usize,
+    exit: usize,
+    dispatch: usize,
+}
+fn trampoline(code: &mut Code) -> Trampoline {
+    let mut e = E::default();
+    for r in [BX, BP, R12, BUD, G, CT] {
+        e.push(r)
+    }
+    e.mov(CT, DI);
+    e.mov(A, SI);
+    e.load(G, CT, X);
+    e.load(BUD, CT, REM);
+    for (g, r) in MAP {
+        e.load(r, G, g as i32 * 8)
+    }
+    e.mem(false, &[0x0f, 0xae], 3, CT, SAVED); // stmxcsr
+    e.mem(false, &[0x0f, 0xae], 2, CT, MXCSR); // ldmxcsr
+    e.v.extend([0xff, 0xe0]); // jmp rax
+    let exit = e.v.len();
+    e.mem(false, &[0x0f, 0xae], 3, CT, FLAGS);
+    e.mem(false, &[0x0f, 0xae], 2, CT, SAVED);
+    for (g, r) in MAP {
+        e.save(G, g as i32 * 8, r)
+    }
+    e.save(CT, REM, BUD);
+    for r in [CT, G, BUD, R12, BP, BX] {
+        e.pop(r)
+    }
+    e.b(0xc3);
+    let dispatch = e.v.len();
+    // rax is next guest PC. Dynamic targets use an exact-tag checked code table.
+    e.mov(C, A);
+    e.shift(true, C, 5, 1);
+    e.mov(D, A);
+    e.shift(true, D, 5, 14);
+    e.rr(true, 0x31, C, D);
+    e.alu_i(false, C, 4, (LOOK - 1) as i32);
+    e.shift(true, C, 4, 4);
+    e.load(D, CT, LOOKUP);
+    e.rr(true, 0x01, C, D);
+    e.mem(true, &[0x3b], A, C, 0);
+    let miss = e.j(Some(5));
+    e.load(D, C, 8);
+    e.v.extend([0xff, 0xe2]);
+    e.patch(miss, exit);
+    let base = code.append(&e.v);
+    Trampoline {
+        enter: base,
+        exit: base + exit,
+        dispatch: base + dispatch,
+    }
+}
+#[derive(Clone, Copy)]
+enum BlockState {
+    Slow,
+    Code(usize),
+}
+pub(super) struct Native {
+    code: Code,
+    stub: Trampoline,
+    blocks: HashMap<u64, BlockState>,
+    pending: HashMap<u64, Vec<usize>>,
+    lookup: Box<[Entry]>,
+    read: Box<[Page]>,
+    write: Box<[Page]>,
+    epoch: u64,
+    touched_read: Vec<usize>,
+    touched_write: Vec<usize>,
+}
+pub(super) struct Outcome {
+    pub pc: u64,
+    pub done: usize,
+    pub fallback: bool,
+}
+impl Native {
+    pub(super) fn new(translated: bool) -> Option<Self> {
+        let mut code = Code::new()?;
+        let stub = trampoline(&mut code);
+        Some(Self {
+            code,
+            stub,
+            blocks: HashMap::new(),
+            pending: HashMap::new(),
+            lookup: vec![MISS; LOOK].into_boxed_slice(),
+            read: pages(translated),
+            write: pages(translated),
+            epoch: u64::MAX,
+            touched_read: Vec::new(),
+            touched_write: Vec::new(),
+        })
+    }
+    fn reset(&mut self, epoch: u64) {
+        self.code.len = 0;
+        self.stub = trampoline(&mut self.code);
+        for &pc in self.blocks.keys() {
+            self.lookup[lookup_index(pc)] = MISS;
+        }
+        self.blocks.clear();
+        self.pending.clear();
+        for i in self.touched_read.drain(..) {
+            self.read[i] = EMPTY;
+        }
+        for i in self.touched_write.drain(..) {
+            self.write[i] = EMPTY;
+        }
+        self.epoch = epoch;
+    }
+    pub(super) fn remember(&mut self, epoch: u64, kind: usize, va: u64, ptr: u64) {
+        if self.epoch != epoch || kind == 0 {
+            return;
+        }
+        let tag = (va >> 12) + 1;
+        let (cache, touched) = if kind == 1 {
+            (&mut self.read, &mut self.touched_read)
+        } else {
+            (&mut self.write, &mut self.touched_write)
+        };
+        let i = tag as usize & (TLB - 1);
+        if cache[i].tag == 0 {
+            touched.push(i);
+        }
+        cache[i] = Page {
+            tag,
+            bias: ptr.wrapping_sub(va),
+        };
+    }
+    pub(super) fn run(
+        &mut self,
+        h: &mut Hart,
+        b: &mut impl Bus,
+        ops: &[Ins],
+        budget: usize,
+    ) -> Option<Outcome> {
+        if self.epoch != h.generation || self.code.len > SIZE - 65536 {
+            self.reset(h.generation)
+        }
+        let pc = h.pc;
+        let block = match self.blocks.get(&pc) {
+            Some(&BlockState::Code(x)) => x,
+            Some(&BlockState::Slow) => return None,
+            None => self.compile(h, ops)?,
+        };
+        self.lookup[lookup_index(pc)] = Entry {
+            tag: pc,
+            code: self.code.addr(block),
+        };
+        let (ptr, base, len) = b.native_ram()?;
+
+        let mut cx = Context {
+            x: h.x.as_mut_ptr(),
+            ram_base: base,
+            ram_bias: ptr.wrapping_sub(base),
+            ram_last: len,
+            read: self.read.as_ptr(),
+            write: self.write.as_ptr(),
+            lookup: self.lookup.as_ptr(),
+            remaining: budget as i64,
+            reason: 0,
+            reservation: h.reservation.map_or(u64::MAX, |x| x.0),
+            reservation_size: h.reservation.map_or(0, |x| u64::from(x.1)),
+            fp: h.fp.as_mut_ptr(),
+            mxcsr: 0x1f80 | ([0, 3, 1, 2, 0, 0, 0, 0][(h.csrs[3] >> 5) as usize & 7] << 13),
+            saved: 0,
+            flags: 0,
+            dirty: 0,
+        };
+        // The module emits only our own fixed instruction encodings into an RX
+        // mapping, with guest addresses checked before generating host RAM accesses.
+        let func: unsafe extern "C" fn(*mut Context, u64) -> u64 =
+            unsafe { std::mem::transmute(self.code.addr(self.stub.enter)) };
+        let pc = unsafe { func(&mut cx, self.code.addr(block)) };
+        if cx.dirty != 0 {
+            h.csrs[0x300] |= 3 << 13;
+        }
+        if cx.flags & 32 != 0 {
+            h.csrs[3] |= 1;
+            h.csrs[0x300] |= 3 << 13;
+        }
+        let done = (budget as i64 - cx.remaining) as usize;
+        h.reservation = if cx.reservation_size == 0 {
+            None
+        } else {
+            Some((cx.reservation, cx.reservation_size as u8))
+        };
+
+        Some(Outcome {
+            pc,
+            done,
+            fallback: cx.reason != 0,
+        })
+    }
+    fn compile(&mut self, h: &Hart, ops: &[Ins]) -> Option<usize> {
+        let start = h.pc;
+        let mut c = Compiler::new(
+            start,
+            h.data_translation(),
+            h.isa.has(super::Isa::C),
+            h.csrs[0x300] & (3 << 13) != 0,
+            (h.csrs[3] >> 5) as u8,
+        );
+        for (index, &i) in ops.iter().enumerate() {
+            // A straight-line read/modify/write may reuse a checked write
+            // translation. Never assume that read permission implies write.
+            let rest = &ops[index + 1..];
+            c.reuse_load = i.op == 3
+                && i.rd != i.a
+                && rest
+                    .iter()
+                    .find(|op| {
+                        !matches!(op.op, 0x13 | 0x1b | 0x33 | 0x3b)
+                            || op.rd == i.a
+                            || matches!(op.op, 0x33 | 0x3b) && op.word >> 25 == 1 && op.f != 0
+                    })
+                    .is_some_and(|op| {
+                        op.op == 0x23 && op.a == i.a && op.imm == i.imm && (op.f & 3) == (i.f & 3)
+                    });
+            if !c.emit(i) {
+                break;
+            }
+        }
+        if c.done == 0 {
+            self.blocks.insert(start, BlockState::Slow);
+            return None;
+        }
+        c.end();
+        let at = self.code.append(&c.e.v);
+        self.blocks.insert(start, BlockState::Code(at));
+        self.lookup[lookup_index(start)] = Entry {
+            tag: start,
+            code: self.code.addr(at),
+        };
+        if let Some(p) = self.pending.remove(&start) {
+            for pos in p {
+                self.code.patch(pos, at)
+            }
+        }
+        for p in c.exits {
+            self.code.patch(at + p, self.stub.exit)
+        }
+        for p in c.dispatches {
+            self.code.patch(at + p, self.stub.dispatch)
+        }
+        for (target, loc) in c.links {
+            let loc = at + loc;
+            if let Some(BlockState::Code(dest)) = self.blocks.get(&target) {
+                self.code.patch(loc, *dest)
+            } else {
+                self.pending.entry(target).or_default().push(loc)
+            }
+        }
+        Some(at)
+    }
+}
+struct Compiler {
+    e: E,
+    pc: u64,
+    done: i32,
+    terminated: bool,
+    translated: bool,
+    compressed: bool,
+    fs: bool,
+    frm: u8,
+    fma: bool,
+    fp_written: bool,
+    exits: Vec<usize>,
+    dispatches: Vec<usize>,
+    links: Vec<(u64, usize)>,
+    faults: Vec<(usize, u64, i32)>,
+    checked: Option<(u8, u64, u8)>,
+    reuse_load: bool,
+}
+impl Compiler {
+    fn new(pc: u64, translated: bool, compressed: bool, fs: bool, frm: u8) -> Self {
+        Self {
+            e: E::default(),
+            pc,
+            done: 0,
+            terminated: false,
+            translated,
+            compressed,
+            fs,
+            frm,
+            fma: std::is_x86_feature_detected!("fma"),
+            fp_written: false,
+            exits: vec![],
+            dispatches: vec![],
+            links: vec![],
+            faults: vec![],
+            checked: None,
+            reuse_load: false,
+        }
+    }
+    fn check(&mut self, cc: u8) {
+        self.faults.push((self.e.j(Some(cc)), self.pc, self.done));
+    }
+    fn slow(&mut self) {
+        let j = self.e.j(None);
+        self.faults.push((j, self.pc, self.done));
+        self.terminated = true;
+    }
+    fn tail(&mut self, target: u64) {
+        self.e.finish(self.done);
+        let link = self.e.j(Some(15));
+        self.links.push((target, link));
+        self.e.here(link);
+        self.e.imm(A, target);
+        self.exits.push(self.e.j(None));
+    }
+    fn dynamic(&mut self) {
+        self.e.finish(self.done);
+        self.exits.push(self.e.j(Some(14)));
+        self.dispatches.push(self.e.j(None));
+    }
+    fn end(&mut self) {
+        if !self.terminated {
+            self.tail(self.pc)
+        }
+        for (at, pc, done) in std::mem::take(&mut self.faults) {
+            self.e.here(at);
+            self.exits.push(self.e.fail(pc, done, 1));
+        }
+    }
+    fn arith(&mut self, i: Ins) -> bool {
+        let f = i.f;
+        let is_imm = matches!(i.op, 0x13 | 0x1b);
+        let word = matches!(i.op, 0x1b | 0x3b);
+        let fun = i.word >> 25;
+        let op = if is_imm {
+            match f {
+                0 => 0,
+                1 if (if word { fun } else { i.word >> 26 }) == 0 => 1,
+                2 if !word => 2,
+                3 if !word => 3,
+                4 if !word => 4,
+                5 if (if word { fun } else { i.word >> 26 }) == 0 => 5,
+                5 if (if word { fun } else { i.word >> 26 }) == (if word { 32 } else { 16 }) => 8,
+                6 if !word => 6,
+                7 if !word => 7,
+                _ => return false,
+            }
+        } else {
+            match (fun, f) {
+                (0, 0) => 0,
+                (32, 0) => 9,
+                (0, 1) => 1,
+                (0, 2) if !word => 2,
+                (0, 3) if !word => 3,
+                (0, 4) if !word => 4,
+                (0, 5) => 5,
+                (32, 5) => 8,
+                (0, 6) if !word => 6,
+                (0, 7) if !word => 7,
+                (1, 0) => 10,
+                _ => return false,
+            }
+        };
+        if i.rd == 0 {
+            return true;
+        }
+        let e = &mut self.e;
+        let a = e.get(i.a, A);
+        let b = if is_imm { None } else { Some(e.get(i.b, C)) };
+        let mut r = mapped(i.rd).unwrap_or(A);
+        if b == Some(r) && r != a {
+            r = A
+        }
+        if matches!(op, 1 | 5 | 8)
+            && !is_imm
+            && let Some(b) = b
+        {
+            e.mov(C, b)
+        }
+        e.mov(r, a);
+        match op {
+            0 | 4 | 6 | 7 | 9 => {
+                if let Some(b) = b {
+                    e.rr(
+                        !word,
+                        match op {
+                            0 => 0x01,
+                            4 => 0x31,
+                            6 => 0x09,
+                            7 => 0x21,
+                            _ => 0x29,
+                        },
+                        r,
+                        b,
+                    )
+                } else {
+                    e.alu_i(
+                        !word,
+                        r,
+                        match op {
+                            0 => 0,
+                            4 => 6,
+                            6 => 1,
+                            _ => 4,
+                        },
+                        i.imm as i32,
+                    )
+                }
+            }
+            1 | 5 | 8 => {
+                let k = match op {
+                    1 => 4,
+                    5 => 5,
+                    _ => 7,
+                };
+                if is_imm {
+                    e.shift(!word, r, k, (i.imm & if word { 31 } else { 63 }) as u8)
+                } else {
+                    e.shift_cl(!word, r, k)
+                }
+            }
+            2 | 3 => {
+                if let Some(b) = b {
+                    e.rr(true, 0x39, r, b)
+                } else {
+                    e.alu_i(true, r, 7, i.imm as i32)
+                }
+                e.set(r, if op == 2 { 12 } else { 2 })
+            }
+            10 => e.rr2(!word, 0xaf, r, b.unwrap()),
+            _ => unreachable!(),
+        }
+        if word {
+            e.rex(true, r, 0, r);
+            e.b(0x63);
+            e.b(0xc0 | ((r & 7) << 3) | (r & 7));
+        }
+        e.put(i.rd, r);
+        true
+    }
+    fn mul_div(&mut self, i: Ins) -> bool {
+        let word = i.op == 0x3b;
+        let f = i.f;
+        if word && f < 4 {
+            return false;
+        }
+        if i.rd == 0 {
+            return true;
+        }
+        let e = &mut self.e;
+        let a = e.get(i.a, A);
+        e.mov(A, a);
+        let b = e.get(i.b, C);
+        e.mov(C, b);
+        if f < 4 {
+            let mul = |e: &mut E, signed| {
+                e.rex(true, 0, 0, C);
+                e.b(0xf7);
+                e.b(0xc0 | ((if signed { 5 } else { 4 }) << 3) | C)
+            };
+            match f {
+                1 => mul(e, true),
+                3 => mul(e, false),
+                2 => {
+                    e.rr(true, 0x85, A, A);
+                    let positive = e.j(Some(9));
+                    mul(e, false);
+                    e.rr(true, 0x29, D, C);
+                    let done = e.j(None);
+                    e.here(positive);
+                    mul(e, false);
+                    e.here(done)
+                }
+                _ => return false,
+            }
+            e.put(i.rd, D);
+            return true;
+        }
+        let signed = f & 1 == 0;
+        let rem = f >= 6;
+        let result = if rem { D } else { A };
+        e.rr(!word, 0x85, C, C);
+        let zero = e.j(Some(4));
+        let mut minus_one = None;
+        if signed {
+            e.alu_i(!word, C, 7, -1);
+            let regular = e.j(Some(5));
+            if rem {
+                e.rr(false, 0x31, D, D)
+            } else {
+                e.rex(!word, 0, 0, A);
+                e.v.extend([0xf7, 0xd8]);
+            }
+            minus_one = Some(e.j(None));
+            e.here(regular);
+            if !word {
+                e.b(0x48)
+            }
+            e.b(0x99); // cqo/cdq, avoids host division overflow
+        } else {
+            e.rr(false, 0x31, D, D)
+        }
+        e.rex(!word, 0, 0, C);
+        e.b(0xf7);
+        e.b((if signed { 0xf8 } else { 0xf0 }) | C);
+        let done = e.j(None);
+        e.here(zero);
+        if rem {
+            e.mov(D, A)
+        } else {
+            e.imm(A, u64::MAX)
+        }
+        e.here(done);
+        if let Some(j) = minus_one {
+            e.here(j)
+        }
+        if word {
+            e.rex(true, result, 0, result);
+            e.b(0x63);
+            e.b(0xc0 | ((result & 7) << 3) | (result & 7));
+        }
+        e.put(i.rd, result);
+        true
+    }
+    // Produces checked host pointer in rax; rcx/rdx are scratch. No memory
+    // side effects until alignment, physical range and permission checks pass.
+    fn address(&mut self, base: u8, off: i64, n: u8, write: bool) {
+        let r = self.e.get(base, A);
+        self.e.mov(A, r);
+        self.e.alu_i(true, A, 0, off as i32);
+        if n != 1 {
+            self.e.rex(true, 0, 0, A);
+            self.e.b(0xf7);
+            self.e.b(0xc0);
+            self.e.d((n - 1) as i32);
+            self.check(5)
+        }
+        if !self.translated {
+            self.e.mov(D, A);
+            self.e.mem(true, &[0x2b], D, CT, BASE);
+            self.e.mem(true, &[0x3b], D, CT, LAST);
+            self.check(3);
+            // offset + RAM host pointer (= bias + base)
+            self.e.mem(true, &[0x03], A, CT, BIAS);
+        } else {
+            self.e.mov(C, A);
+            self.e.shift(true, C, 5, 12);
+            self.e.alu_i(true, C, 0, 1);
+            self.e.mov(D, C);
+            self.e.alu_i(false, D, 4, (TLB - 1) as i32);
+            self.e.shift(true, D, 4, 4);
+            self.e
+                .mem(true, &[0x03], D, CT, if write { WRITE } else { READ });
+            self.e.mem(true, &[0x3b], C, D, 0);
+            self.check(5);
+            self.e.mem(true, &[0x03], A, D, 8);
+        }
+    }
+    fn memory(&mut self, i: Ins) -> bool {
+        let fp = matches!(i.op, 7 | 0x27);
+        let write = matches!(i.op, 0x23 | 0x27);
+        let f = i.f;
+        if fp || if write { f > 3 } else { f > 6 } {
+            return false;
+        }
+        let n = 1 << (f & 3);
+        let key = (i.a, i.imm, n);
+        if write && self.checked == Some(key) {
+            self.e.mov(A, D)
+        } else {
+            self.address(i.a, i.imm as i64, n, write || self.reuse_load);
+        }
+        self.checked = None;
+        if !write && self.reuse_load {
+            self.e.mov(D, A);
+            self.checked = Some(key);
+        }
+        let e = &mut self.e;
+        if write {
+            let r = e.get(i.b, C);
+            if n == 2 {
+                e.b(0x66)
+            }
+            if n == 1 && (4..8).contains(&r) {
+                e.b(0x40)
+            }
+            e.mem(n == 8, &[if n == 1 { 0x88 } else { 0x89 }], r, A, 0);
+            e.rr(false, 0x31, C, C);
+            e.save(CT, RSZ, C);
+        } else {
+            let r = mapped(i.rd).unwrap_or(C);
+            if n == 4 && f == 2 {
+                e.mem(true, &[0x63], r, A, 0)
+            } else if n <= 2 {
+                e.mem(
+                    f < 4,
+                    &[
+                        0x0f,
+                        match (n, f < 4) {
+                            (1, true) => 0xbe,
+                            (2, true) => 0xbf,
+                            (1, false) => 0xb6,
+                            _ => 0xb7,
+                        },
+                    ],
+                    r,
+                    A,
+                    0,
+                )
+            } else {
+                e.mem(n == 8, &[0x8b], r, A, 0)
+            }
+            e.put(i.rd, r)
+        }
+        true
+    }
+    fn atomic(&mut self, i: Ins) -> bool {
+        let op = i.word >> 27;
+        let lr = op == 2;
+        let sc = op == 3;
+        if !matches!(i.f, 2 | 3)
+            || !matches!(op, 0 | 1 | 2 | 3 | 4 | 8 | 12 | 16 | 20 | 24 | 28)
+            || lr && i.b != 0
+        {
+            return false;
+        }
+        let n = 1 << i.f;
+        self.address(i.a, 0, n, !lr);
+        let e = &mut self.e;
+        if lr {
+            e.mov(D, A);
+            e.mem(true, &[0x2b], D, CT, BIAS);
+            e.save(CT, RES, D);
+            e.imm(D, n as u64);
+            e.save(CT, RSZ, D);
+            e.mem(true, &[if n == 4 { 0x63 } else { 0x8b }], C, A, 0);
+            e.put(i.rd, C);
+            return true;
+        }
+        if sc {
+            e.mov(D, A);
+            e.mem(true, &[0x2b], D, CT, BIAS);
+            e.mem(true, &[0x3b], D, CT, RES);
+            let failed1 = e.j(Some(5));
+            e.load(D, CT, RSZ);
+            e.alu_i(true, D, 7, n as i32);
+            let failed2 = e.j(Some(5));
+            let v = e.get(i.b, C);
+            e.mem(n == 8, &[0x89], v, A, 0);
+            e.rr(false, 0x31, D, D);
+            let done = e.j(None);
+            e.here(failed1);
+            e.here(failed2);
+            e.imm(D, 1);
+            e.here(done);
+            e.rr(false, 0x31, C, C);
+            e.save(CT, RSZ, C);
+            e.put(i.rd, D);
+            return true;
+        }
+        e.mem(true, &[if n == 4 { 0x63 } else { 0x8b }], C, A, 0);
+        let value = e.get(i.b, D);
+        e.mov(D, value);
+        match op {
+            0 => e.rr(n == 8, 0x01, D, C),
+            1 => {}
+            4 => e.rr(n == 8, 0x31, D, C),
+            8 => e.rr(n == 8, 0x09, D, C),
+            12 => e.rr(n == 8, 0x21, D, C),
+            16 | 20 | 24 | 28 => {
+                e.rr(n == 8, 0x39, C, D);
+                e.rr2(
+                    n == 8,
+                    0x40 | match op {
+                        16 => 12,
+                        20 => 15,
+                        24 => 2,
+                        _ => 7,
+                    },
+                    D,
+                    C,
+                )
+            }
+            _ => unreachable!(),
+        }
+        e.mem(n == 8, &[0x89], D, A, 0);
+        e.put(i.rd, C);
+        e.rr(false, 0x31, D, D);
+        e.save(CT, RSZ, D);
+        true
+    }
+    // Moderate finite operands cannot overflow, underflow or produce NaN
+    // in these arithmetic operations. All exceptional ranges, non-native
+    // rounding modes and conversions retain the exact integer FP implementation.
+    fn fp_operand(&mut self, g: u8, xmm: u8, double: bool) {
+        self.e.load(C, D, g as i32 * 8);
+        if !double {
+            self.e.mov(A, C);
+            self.e.shift(true, A, 5, 32);
+            self.e.alu_i(false, A, 7, -1);
+            self.check(5)
+        }
+        self.e.mov(A, C);
+        self.e.shift(true, A, 5, if double { 52 } else { 23 });
+        let bias = if double { 1023 } else { 127 };
+        let radius = bias / 4;
+        self.e.alu_i(false, A, 4, if double { 2047 } else { 255 });
+        self.e.alu_i(false, A, 5, bias - radius);
+        self.e.alu_i(false, A, 7, radius * 2 + 1);
+        self.check(3);
+        self.e.b(0x66);
+        self.e.rex(double, xmm, 0, C);
+        self.e.v.extend([0x0f, 0x6e, 0xc0 | (xmm << 3) | C]);
+    }
+    fn dirty_fp(&mut self) {
+        if !self.fp_written {
+            self.e.rex(false, 0, 0, CT);
+            self.e.b(0xc6);
+            self.e.b(0x80 | (CT & 7));
+            self.e.d(DIRTY);
+            self.e.b(1);
+            self.fp_written = true
+        }
+    }
+    fn floating(&mut self, i: Ins) -> bool {
+        if !self.fs || self.frm > 3 || i.f != 7 && i.f != self.frm {
+            return false;
+        }
+        let w = i.word;
+        let double = (w >> 25) & 3 == 1;
+        if (w >> 25) & 3 > 1 {
+            return false;
+        }
+        let fma = i.op != 0x53;
+        let fun = w >> 27;
+        if fma && !self.fma || !fma && !matches!(fun, 0..=3) {
+            return false;
+        }
+        self.e.load(D, CT, FP);
+        self.fp_operand(i.a, 0, double);
+        self.fp_operand(i.b, 1, double);
+        if fma {
+            self.fp_operand((w >> 27) as u8, 2, double);
+            let code = match i.op {
+                0x43 => 0xa9,
+                0x47 => 0xab,
+                0x4b => 0xaf,
+                0x4f => 0xad,
+                _ => unreachable!(),
+            };
+            self.e
+                .v
+                .extend([0xc4, 0xe2, if double { 0xf1 } else { 0x71 }, code, 0xc2]);
+        } else {
+            self.e.v.extend([
+                if double { 0xf2 } else { 0xf3 },
+                0x0f,
+                match fun {
+                    0 => 0x58,
+                    1 => 0x5c,
+                    2 => 0x59,
+                    _ => 0x5e,
+                },
+                0xc1,
+            ]);
+        }
+        if double {
+            self.e.b(0x66);
+            self.e.rex(true, 0, 0, C);
+            self.e.v.extend([0x0f, 0x7e, 0xc0 | C]);
+        } else {
+            self.e.v.extend([0x66, 0x0f, 0x7e, 0xc0 | C]);
+            self.e.imm(A, 0xffff_ffff_0000_0000);
+            self.e.rr(true, 0x09, C, A);
+        }
+        self.e.save(D, i.rd as i32 * 8, C);
+        self.dirty_fp();
+        true
+    }
+    fn emit(&mut self, i: Ins) -> bool {
+        if self.terminated {
+            return false;
+        }
+        let next = self.pc.wrapping_add(i.len as u64);
+        let target = self.pc.wrapping_add(i.imm);
+        if let Some((base, _, _)) = self.checked
+            && (matches!(i.op, 0x33 | 0x3b) && i.word >> 25 == 1 && i.f != 0
+                || !matches!(i.op, 0x13 | 0x1b | 0x33 | 0x3b | 0x23)
+                || i.op != 0x23 && base == i.rd)
+        {
+            self.checked = None;
+        }
+        let e = &mut self.e;
+        match i.op {
+            0x37 | 0x17 => {
+                let r = mapped(i.rd).unwrap_or(A);
+                if i.rd != 0 {
+                    e.imm(r, if i.op == 0x37 { i.imm } else { target });
+                    e.put(i.rd, r)
+                }
+            }
+            0x33 | 0x3b if i.word >> 25 == 1 && i.f != 0 => {
+                if !self.mul_div(i) {
+                    self.slow();
+                    return false;
+                }
+            }
+            0x13 | 0x1b | 0x33 | 0x3b => {
+                if !self.arith(i) {
+                    self.slow();
+                    return false;
+                }
+            }
+            0x43 | 0x47 | 0x4b | 0x4f | 0x53 => {
+                if !self.floating(i) {
+                    self.slow();
+                    return false;
+                }
+            }
+            0x2f => {
+                if !self.atomic(i) {
+                    self.slow();
+                    return false;
+                }
+            }
+            3 | 0x23 => {
+                if !self.memory(i) {
+                    self.slow();
+                    return false;
+                }
+            }
+            0x63 if matches!(i.f, 0 | 1 | 4 | 5 | 6 | 7) => {
+                if !self.compressed && target & 3 != 0 {
+                    self.slow();
+                    return false;
+                }
+                let a = e.get(i.a, C);
+                let b = e.get(i.b, D);
+                e.rr(true, 0x39, a, b);
+                let not_taken = e.j(Some(match i.f {
+                    0 => 5,
+                    1 => 4,
+                    4 => 13,
+                    5 => 12,
+                    6 => 3,
+                    7 => 2,
+                    _ => unreachable!(),
+                }));
+                self.done += 1;
+                self.tail(target);
+                self.e.here(not_taken);
+                self.tail(next);
+                self.terminated = true;
+                return false;
+            }
+            0x6f => {
+                if !self.compressed && target & 3 != 0 {
+                    self.slow();
+                    return false;
+                }
+                if i.rd != 0 {
+                    e.imm(A, next);
+                    e.put(i.rd, A)
+                }
+                self.done += 1;
+                self.tail(target);
+                self.terminated = true;
+                return false;
+            }
+            0x67 if i.f == 0 && self.compressed => {
+                let a = e.get(i.a, A);
+                e.mov(A, a);
+                e.alu_i(true, A, 0, i.imm as i32);
+                e.alu_i(true, A, 4, -2);
+                if i.rd != 0 {
+                    e.imm(C, next);
+                    e.put(i.rd, C)
+                }
+                self.done += 1;
+                self.dynamic();
+                self.terminated = true;
+                return false;
+            }
+            _ => {
+                self.slow();
+                return false;
+            }
+        }
+        self.pc = next;
+        self.done += 1;
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    satp: u64,
+    status: u64,
+    mode: u8,
+    frm: u8,
+}
+impl Key {
+    fn of(h: &Hart) -> Self {
+        let s = h.csrs[0x300];
+        let mprv = h.mode == 3 && s & (1 << 17) != 0;
+        let data = if mprv { ((s >> 11) & 3) as u8 } else { h.mode };
+        let satp = if h.mode != 3 || data != 3 {
+            h.csrs[0x180]
+        } else {
+            0
+        };
+        Self {
+            satp,
+            status: ((data as u64) << 11)
+                | if data != 3 && satp >> 60 != 0 {
+                    s & (3 << 18)
+                } else {
+                    0
+                }
+                | u64::from(s & (3 << 13) != 0),
+            mode: h.mode,
+            frm: (h.csrs[3] >> 5) as u8,
+        }
+    }
+}
+
+struct CachedContext {
+    key: Key,
+    use_count: u64,
+    engine: Native,
+}
+pub(super) struct Pool {
+    contexts: Vec<CachedContext>,
+    clock: u64,
+    disabled: bool,
+}
+impl Pool {
+    pub fn new() -> Self {
+        Self {
+            contexts: Vec::new(),
+            clock: 0,
+            disabled: false,
+        }
+    }
+    pub fn run(
+        &mut self,
+        h: &mut Hart,
+        b: &mut impl Bus,
+        ops: &[Ins],
+        budget: usize,
+    ) -> Option<Outcome> {
+        if self.disabled {
+            return None;
+        }
+        let key = Key::of(h);
+        self.clock = self.clock.wrapping_add(1);
+        let i = if let Some(i) = self.contexts.iter().position(|x| x.key == key) {
+            i
+        } else if self.contexts.len() < 4 {
+            let Some(engine) = Native::new(h.data_translation()) else {
+                self.disabled = true;
+                return None;
+            };
+            self.contexts.push(CachedContext {
+                key,
+                use_count: self.clock,
+                engine,
+            });
+            self.contexts.len() - 1
+        } else {
+            let i = self
+                .contexts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, x)| x.use_count)
+                .unwrap()
+                .0;
+            let x = &mut self.contexts[i];
+            x.key = key;
+            x.engine.reset(h.generation);
+            if h.data_translation() && x.engine.read.is_empty() {
+                x.engine.read = pages(true);
+                x.engine.write = pages(true);
+            }
+            i
+        };
+        let x = &mut self.contexts[i];
+        x.use_count = self.clock;
+        x.engine.run(h, b, ops, budget)
+    }
+    pub fn remember(&mut self, h: &Hart, kind: usize, va: u64, ptr: u64) {
+        let key = Key::of(h);
+        if let Some(x) = self.contexts.iter_mut().find(|x| x.key == key) {
+            x.engine.remember(h.generation, kind, va, ptr)
+        }
+    }
+}
