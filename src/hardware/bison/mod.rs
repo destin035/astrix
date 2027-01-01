@@ -11,7 +11,7 @@ use ram::Ram;
 use std::sync::Arc;
 
 use super::Serial;
-use super::riscv::{Blocks, Bus, Hart, Isa};
+use super::riscv::{Blocks, Bus, Hart, Isa, StoreEffect};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -44,7 +44,13 @@ struct Plic {
     pending: u32,
     claimed: u32,
 }
+const SYSCON_COMMAND: u64 = 0x10003000;
+enum PowerRequest {
+    Reboot,
+    PowerOff,
+}
 struct Board {
+    power_request: Option<PowerRequest>,
     mem: Ram,
     boot: Arc<BootImage>,
     sram: Box<[u8]>,
@@ -60,6 +66,25 @@ struct Board {
     msip: bool,
 }
 impl Board {
+    fn new(mem: Ram, boot: Arc<BootImage>, mmc: emmc::Emmc) -> Self {
+        Self {
+            power_request: None,
+            mem,
+            mmc,
+            sdhci: sdhci::DwMshc::new(),
+            boot,
+            sram: vec![0; SRAM_SIZE].into_boxed_slice(),
+            spi: BootSpi::default(),
+            ddr_ready: false,
+            uart: Uart::default(),
+            plic: Plic::default(),
+            started: Instant::now(),
+            time_offset: 0,
+            mtimecmp: u64::MAX,
+            msip: false,
+        }
+    }
+
     fn time(&self) -> u64 {
         ((self.started.elapsed().as_nanos() / 100) as u64).wrapping_add(self.time_offset)
     }
@@ -114,27 +139,43 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
         prctl(29, 1usize, 0usize, 0usize, 0usize);
     }
 
-    let mut board = Board {
-        mem,
-        mmc: emmc::Emmc::new(boot.emmc.clone()),
-        sdhci: sdhci::DwMshc::new(),
-        boot,
-        sram: vec![0; SRAM_SIZE].into_boxed_slice(),
-        spi: BootSpi::default(),
-        ddr_ready: false,
-        uart: Uart::default(),
-        plic: Plic::default(),
-        started: Instant::now(),
-        time_offset: 0,
-        mtimecmp: u64::MAX,
-        msip: false,
-    };
-
+    let mmc = emmc::Emmc::new(boot.emmc.clone());
+    let mut board = Board::new(mem, boot, mmc);
+    loop {
+        let Some(request) = execute(&mut board, serial) else {
+            return;
+        };
+        // Publish already transmitted bytes without moving more host input into
+        // the old UART. The external console endpoint survives reset.
+        serial.exchange(&mut board.uart.tx, &mut board.uart.rx, 0);
+        let Board {
+            mut mem,
+            boot,
+            mut mmc,
+            ..
+        } = board;
+        mmc.reset();
+        match request {
+            PowerRequest::Reboot => {
+                mem.clear();
+                board = Board::new(mem, boot, mmc);
+            }
+            PowerRequest::PowerOff => {
+                drop(mem);
+                // Keep the card (including its private writes) attached until
+                // deletion. No hart or device clocks run while power is off.
+                serial.wait_closed();
+                return;
+            }
+        }
+    }
+}
+fn execute(board: &mut Board, serial: &Serial) -> Option<PowerRequest> {
     let mut cpu = Hart::new(ROM, Isa(Isa::M | Isa::A | Isa::F | Isa::D | Isa::C));
     let mut blocks = Blocks::new();
     loop {
         if serial.closed() {
-            break;
+            return None;
         }
         let sequence = board.sample(serial, &mut cpu);
         if cpu.service_interrupt() {
@@ -169,7 +210,10 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
                 continue;
             }
         }
-        cpu.slice(&mut board, &mut blocks);
+        cpu.slice(board, &mut blocks);
+        if let Some(request) = board.power_request.take() {
+            return Some(request);
+        }
     }
 }
 
@@ -201,7 +245,7 @@ impl Bus for Board {
         Board::load(self, p, n)
     }
     #[inline]
-    fn store(&mut self, p: u64, n: u8, v: u64) -> Option<()> {
+    fn store(&mut self, p: u64, n: u8, v: u64) -> Option<StoreEffect> {
         Board::store(self, p, n, v)
     }
     #[inline]

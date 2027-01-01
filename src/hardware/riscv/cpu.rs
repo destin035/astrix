@@ -208,7 +208,9 @@ impl Hart {
         }
         let p = self.translate(b, va, 2)?;
         self.reservation = None;
-        b.store(p, n, v).ok_or(Fault(7, va))?;
+        if let StoreEffect::EndSlice = b.store(p, n, v).ok_or(Fault(7, va))? {
+            return Err(Exit::BoardEvent);
+        }
         #[cfg(target_arch = "x86_64")]
         self.remember(b, 2, va, p);
         Ok(())
@@ -240,6 +242,7 @@ impl Hart {
         while left > 0 {
             let (ops, hot) = match Blocks::get(&mut blocks.0, self, b) {
                 Ok(ops) => ops,
+                Err(Exit::BoardEvent) => return,
                 Err(Fault(c, v)) => {
                     if self.csrs[0x320] & 1 == 0 {
                         self.cycles = self.cycles.wrapping_add(1)
@@ -275,6 +278,7 @@ impl Hart {
             let ops = if fallback {
                 single = match self.decode_at(b, self.pc) {
                     Ok(i) => [i],
+                    Err(Exit::BoardEvent) => return,
                     Err(Fault(c, v)) => {
                         self.trap(c, v, false);
                         return;
@@ -297,6 +301,7 @@ impl Hart {
                             blocks.1.remember(self, kind, va, ptr);
                         }
                     }
+                    Err(Exit::BoardEvent) => return,
                     Err(Fault(c, v)) => {
                         if inhibit & 1 == 0 {
                             self.cycles = self.cycles.wrapping_add(done + 1)

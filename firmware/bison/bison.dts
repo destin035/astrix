@@ -24,6 +24,12 @@
       flash@0 { compatible = "jedec,spi-nor"; reg = <0>; spi-max-frequency = <50000000>; };
     };
     memory-controller@10002000 { compatible = "astrix,bison-ddr"; reg = <0 0x10002000 0 8>; };
+    syscon: system-controller@10003000 {
+      compatible = "astrix,bison-syscon", "syscon"; reg = <0 0x10003000 0 0x1000>;
+      // OpenSBI owns the command strobes; supervisor software uses SBI SRST.
+      reboot { compatible = "syscon-reboot"; regmap = <&syscon>; offset = <0>; value = <1>; };
+      poweroff { compatible = "syscon-poweroff"; regmap = <&syscon>; offset = <0>; value = <2>; };
+    };
     clint@2000000 {
       compatible = "sifive,clint0","riscv,clint0"; reg = <0 0x2000000 0 0x10000>;
       interrupts-extended = <&cpu_intc 3 &cpu_intc 7>;

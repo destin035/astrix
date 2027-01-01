@@ -215,6 +215,7 @@ impl Board {
             return Some(self.ddr_ready as u64);
         }
         Some(match a {
+            SYSCON_COMMAND if n == 4 => 0, // write strobes, no persistent register bits
             0x10000000..=0x10000007 if n == 1 => u64::from(self.uart.read(a - 0x10000000)),
             0xc000000..=0xfffffff if n == 4 => u64::from(self.plic.read(a - 0xc000000)),
             0x2000000 if n == 4 => u64::from(self.msip),
@@ -234,12 +235,12 @@ impl Board {
         })
     }
     #[inline]
-    pub(super) fn store(&mut self, a: u64, n: u8, v: u64) -> Option<()> {
+    pub(super) fn store(&mut self, a: u64, n: u8, v: u64) -> Option<StoreEffect> {
         if a.wrapping_sub(0x10020000) < 0x1000 && matches!(n, 1 | 2 | 4) {
             let now = self.time();
             self.sdhci
                 .write(&mut self.mmc, (a - 0x10020000) as u32, n as usize, v, now);
-            return Some(());
+            return Some(StoreEffect::Complete);
         }
         let i = a.wrapping_sub(RAM);
         if self.ddr_ready && i < RAM_SIZE as u64 {
@@ -248,23 +249,34 @@ impl Board {
             self.mem
                 .get_mut(i..i + n as usize)?
                 .copy_from_slice(&b[..n as usize]);
-            return Some(());
+            return Some(StoreEffect::Complete);
         }
         let sram = a.wrapping_sub(SRAM as u64);
         if sram < SRAM_SIZE as u64 {
             self.sram
                 .get_mut(sram as usize..sram as usize + n as usize)?
                 .copy_from_slice(&v.to_le_bytes()[..n as usize]);
-            return Some(());
+            return Some(StoreEffect::Complete);
         }
         if a.wrapping_sub(BOOT_SPI as u64) < 16 && n == 4 {
-            return self.spi.write(a - BOOT_SPI as u64, v as u32);
+            return self
+                .spi
+                .write(a - BOOT_SPI as u64, v as u32)
+                .map(|()| StoreEffect::Complete);
         }
         if a == DDR_CTRL as u64 && n == 4 {
             self.ddr_ready |= v & 1 != 0;
-            return Some(());
+            return Some(StoreEffect::Complete);
         }
         match a {
+            SYSCON_COMMAND if n == 4 => {
+                self.power_request = match v as u32 {
+                    1 => Some(PowerRequest::Reboot),
+                    2 => Some(PowerRequest::PowerOff),
+                    _ => return Some(StoreEffect::Complete),
+                };
+                return Some(StoreEffect::EndSlice);
+            }
             0x10000000..=0x10000007 if n == 1 => self.uart.write(a - 0x10000000, v as u8),
             0xc000000..=0xfffffff if n == 4 => self.plic.write(a - 0xc000000, v as u32),
             0x2000000 if n == 4 => self.msip = v & 1 != 0,
@@ -285,6 +297,6 @@ impl Board {
             }
             _ => return None,
         }
-        Some(())
+        Some(StoreEffect::Complete)
     }
 }

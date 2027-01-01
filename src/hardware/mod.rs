@@ -86,6 +86,10 @@ impl Serial {
             .wait_timeout_while(q, timeout, |q| q.input_seq == sequence && !self.closed())
             .unwrap();
     }
+    fn wait_closed(&self) {
+        let q = self.lines.lock().unwrap();
+        drop(self.changed.wait_while(q, |_| !self.closed()).unwrap());
+    }
     fn close(&self) {
         self.stopped.store(true, Ordering::Release);
         let _g = self.lines.lock().unwrap();

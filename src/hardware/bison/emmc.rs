@@ -64,6 +64,7 @@ impl Emmc {
         self.state = State::Idle;
         self.rca = 0;
         self.status = 0;
+        self.bus_test = [0; 8];
         self.count = None;
         self.erase_start = None;
         self.erase_end = None;

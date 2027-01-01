@@ -15,10 +15,19 @@ unsafe extern "C" {
         fd: i32,
         offset: i64,
     ) -> *mut c_void;
+    fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
 }
 // Private anonymous DDR: Linux shares zero pages until each instance writes.
 impl Ram {
+    // Discard private anonymous pages: subsequent reads see zero without
+    // allocating or writing 512 MiB per reboot.
+    pub(super) fn clear(&mut self) {
+        const MADV_DONTNEED: i32 = 4;
+        if unsafe { madvise(self.0.as_ptr().cast(), RAM_SIZE, MADV_DONTNEED) } != 0 {
+            self.fill(0);
+        }
+    }
     pub(super) fn new() -> io::Result<Self> {
         const MAP_PRIVATE: i32 = 0x02;
         const MAP_ANONYMOUS: i32 = 0x20;

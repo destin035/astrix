@@ -7,8 +7,17 @@ mod system;
 pub(super) use cpu::{Blocks, Hart};
 
 #[derive(Clone, Copy)]
-struct Fault(u64, u64);
-type Res<T> = Result<T, Fault>;
+enum Exit {
+    Fault(u64, u64),
+    BoardEvent,
+}
+use Exit::Fault;
+type Res<T> = Result<T, Exit>;
+
+pub(super) enum StoreEffect {
+    Complete,
+    EndSlice,
+}
 
 // The hart is specialized for its physical bus by the Rust compiler. The ISA
 // is a property of the chip, not a user setting or a per-instruction switch.
@@ -16,7 +25,7 @@ pub(super) trait Bus {
     fn fetch16(&mut self, pa: u64) -> Option<u16>;
     fn ram(&self, pa: u64) -> bool;
     fn load(&mut self, pa: u64, width: u8) -> Option<u64>;
-    fn store(&mut self, pa: u64, width: u8, x: u64) -> Option<()>;
+    fn store(&mut self, pa: u64, width: u8, x: u64) -> Option<StoreEffect>;
     fn time(&self) -> u64;
     #[cfg(target_arch = "x86_64")]
     fn native_ram(&mut self) -> Option<(u64, u64, u64)> {
