@@ -1,15 +1,12 @@
 use super::RAM_SIZE;
 use std::{
     ffi::c_void,
-    fs::File,
-    io::{self, Write},
+    io,
     ops::{Deref, DerefMut},
-    os::fd::{AsRawFd, FromRawFd},
     ptr::NonNull,
     slice,
 };
 unsafe extern "C" {
-    fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
     fn mmap(
         addr: *mut c_void,
         length: usize,
@@ -20,28 +17,21 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
 }
-// Sparse, anonymous backing shared by all instances. It is never modified
-// after construction; guest writes only touch the writer's private pages.
-pub(crate) struct RamImage(File);
-impl RamImage {
-    pub fn new(boot: &[u8]) -> io::Result<Self> {
-        if boot.is_empty() || boot.len() > RAM_SIZE {
-            return Err(io::Error::other(
-                "host.boot must be nonempty and fit in Bison's 512 MiB RAM",
-            ));
-        }
-        let fd = unsafe { memfd_create(c"astrix-bison-ram".as_ptr(), 1) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // memfd_create returns a new owned file descriptor on success.
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        file.set_len(RAM_SIZE as u64)?;
-        file.write_all(boot)?;
-        Ok(Self(file))
-    }
-    pub(super) fn map(&self) -> io::Result<Ram> {
-        let p = unsafe { mmap(std::ptr::null_mut(), RAM_SIZE, 3, 2, self.0.as_raw_fd(), 0) };
+// Private anonymous DDR: Linux shares zero pages until each instance writes.
+impl Ram {
+    pub(super) fn new() -> io::Result<Self> {
+        const MAP_PRIVATE: i32 = 0x02;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        let p = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                RAM_SIZE,
+                3,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
         if p as isize == -1 {
             return Err(io::Error::last_os_error());
         }
@@ -52,7 +42,6 @@ impl RamImage {
 }
 pub(super) struct Ram(NonNull<u8>);
 // Each mapping is uniquely owned and private; only one hart mutates it.
-// The immutable backing file is never truncated while the mapping exists.
 unsafe impl Send for Ram {}
 impl Deref for Ram {
     type Target = [u8];

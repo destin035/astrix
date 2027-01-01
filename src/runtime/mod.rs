@@ -1,12 +1,13 @@
 mod console;
 mod endpoint;
-use crate::hardware::{RamImage, Server};
+use crate::hardware::{BootImage, Server};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 struct Registry {
     servers: BTreeMap<String, Server>,
     sequence: u64,
-    image: Option<Arc<RamImage>>,
+    image: Option<Arc<BootImage>>,
+    firmware: firmware::Images,
 }
 impl Registry {
     fn create(&mut self, name: Option<&str>) -> io::Result<String> {
@@ -33,10 +34,24 @@ impl Registry {
         if self.servers.contains_key(&name) {
             return Err(io::Error::other("server already exists"));
         }
-        let image = self.image.clone().ok_or_else(|| {
-            io::Error::other("start Astrix with a firmware package containing host.boot")
-        })?;
-        self.servers.insert(name.clone(), Server::new(image)?);
+        if self.image.is_none() {
+            self.image = Some(Arc::new(BootImage::assemble(&self.firmware)?));
+            // All instances share the same immutable factory ROM and NOR.
+            self.firmware.retain(|k, _| {
+                ![
+                    "bison.bootrom",
+                    "bison.fsbl",
+                    "bison.opensbi",
+                    "bison.uefi",
+                    "bison.dtb",
+                ]
+                .contains(&k.as_str())
+            });
+        }
+        self.servers.insert(
+            name.clone(),
+            Server::new(self.image.as_ref().unwrap().clone())?,
+        );
         Ok(name + "\n")
     }
 }
@@ -85,11 +100,10 @@ pub(super) fn start(package: Option<&Path>) -> io::Result<()> {
     let mut command = Command::new(env::current_exe()?);
     command.args(["start", "--foreground"]);
     if let Some(path) = package {
-        // The child detaches into "/" rather than inheriting the caller's cwd.
+        // Resolve the caller's selected image before the daemon detaches.
         command.arg("--firmware").arg(std::path::absolute(path)?);
     }
     command
-        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(OwnedFd::from(child_end.try_clone()?))
         .stderr(OwnedFd::from(child_end));
@@ -263,17 +277,15 @@ fn handle(mut stream: UnixStream, stop: &SyncSender<UnixStream>, registry: &Mute
 }
 
 pub(super) fn serve(package: Option<&Path>) -> io::Result<()> {
-    let mut images = package.map(firmware::load).transpose()?.unwrap_or_default();
+    let images = package.map(firmware::load).transpose()?.unwrap_or_default();
     let registry = Arc::new(Mutex::new(Registry {
         servers: BTreeMap::new(),
         sequence: 0,
-        image: images
-            .remove("host.boot")
-            .map(|bytes| RamImage::new(&bytes).map(Arc::new))
-            .transpose()?,
+        firmware: images,
+        image: None,
     }));
-    drop(images);
     let endpoint = Endpoint::bind()?;
+    env::set_current_dir("/")?;
     let (stop_tx, stop_rx) = mpsc::sync_channel(1);
     let clients = Arc::new(());
     LISTEN_FD.store(endpoint.listener.as_raw_fd(), Ordering::SeqCst);

@@ -72,11 +72,18 @@ impl Entry {
     }
 }
 
-pub(super) fn create(package: &Path, specs: &[&str]) -> io::Result<()> {
-    let count = u32::try_from(specs.len()).map_err(|_| invalid("too many firmware images"))?;
-    let mut inputs = Vec::new();
+enum Source {
+    File(File),
+    Previous(u64),
+}
+struct Input {
+    entry: Entry,
+    source: Source,
+}
+
+fn inputs(specs: &[&str]) -> io::Result<Vec<Input>> {
+    let mut result = Vec::new();
     let mut keys = HashSet::new();
-    let mut offset = HEADER_LEN;
     for spec in specs {
         let (key, path) = spec
             .split_once('=')
@@ -89,36 +96,121 @@ pub(super) fn create(package: &Path, specs: &[&str]) -> io::Result<()> {
         }
         let file = open_input(Path::new(path))?;
         let length = file.metadata()?.len();
-        inputs.push((
-            Entry {
-                key: key.to_owned(),
+        result.push(Input {
+            entry: Entry {
+                key: key.into(),
                 offset: 0,
                 length,
             },
-            file,
-        ));
-        offset += ENTRY_FIXED_LEN + key.len() as u64;
+            source: Source::File(file),
+        });
     }
-    for (entry, _) in &mut inputs {
-        entry.offset = offset;
+    Ok(result)
+}
+fn write_archive(
+    out: &mut BufWriter<File>,
+    mut members: Vec<Input>,
+    mut old: Option<&mut BufReader<File>>,
+) -> io::Result<()> {
+    let count = u32::try_from(members.len()).map_err(|_| invalid("too many firmware images"))?;
+    let mut offset = members.iter().try_fold(HEADER_LEN, |n, m| {
+        n.checked_add(ENTRY_FIXED_LEN + m.entry.key.len() as u64)
+            .ok_or_else(|| invalid("package too large"))
+    })?;
+    out.write_all(MAGIC)?;
+    out.write_all(&count.to_le_bytes())?;
+    for m in &mut members {
+        m.entry.offset = offset;
         offset = offset
-            .checked_add(entry.length)
+            .checked_add(m.entry.length)
             .ok_or_else(|| invalid("package too large"))?;
+        m.entry.write(out)?;
     }
-    new_output(package, |out| {
-        out.write_all(MAGIC)?;
-        out.write_all(&count.to_le_bytes())?;
-        for (entry, _) in &inputs {
-            entry.write(out)?;
-        }
-        for (entry, mut file) in inputs {
-            copy_bytes(&mut file, out, entry.length)?;
-            if file.metadata()?.len() != entry.length {
-                return Err(invalid(format!("image size changed: {}", entry.key)));
+    for m in members {
+        match m.source {
+            Source::File(mut file) => {
+                copy_bytes(&mut file, out, m.entry.length)?;
+                if file.metadata()?.len() != m.entry.length {
+                    return Err(invalid(format!("image size changed: {}", m.entry.key)));
+                }
+            }
+            Source::Previous(offset) => {
+                let f = old.as_deref_mut().expect("existing archive");
+                f.seek(SeekFrom::Start(offset))?;
+                copy_bytes(f, out, m.entry.length)?;
             }
         }
-        Ok(())
-    })
+    }
+    Ok(())
+}
+pub(super) fn create(path: &Path, specs: &[&str]) -> io::Result<()> {
+    let sources = inputs(specs)?;
+    new_output(path, |out| write_archive(out, sources, None))
+}
+pub(super) fn update(path: &Path, specs: &[&str]) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = File::open(parent)?;
+    // A waiter may open the previous inode just before a concurrent rename.
+    // Lock and recheck its identity; never lock the user's entire directory.
+    let mut archive = loop {
+        let candidate = open_input(path)?;
+        candidate.lock()?;
+        let named = path.symlink_metadata()?;
+        if !named.is_file() {
+            return Err(invalid("expected a regular firmware package"));
+        }
+        let locked = candidate.metadata()?;
+        if (locked.dev(), locked.ino()) == (named.dev(), named.ino()) {
+            break Archive::read_index(candidate).map_err(|e| at(path, e))?;
+        }
+    };
+    let replacements = inputs(specs)?;
+    let mut additions: Vec<Option<Input>> = replacements.into_iter().map(Some).collect();
+    let mut members = Vec::new();
+    for entry in archive.entries {
+        if let Some(slot) = additions
+            .iter_mut()
+            .find(|m| m.as_ref().is_some_and(|m| m.entry.key == entry.key))
+        {
+            members.push(slot.take().unwrap());
+        } else {
+            let offset = entry.offset;
+            members.push(Input {
+                entry,
+                source: Source::Previous(offset),
+            });
+        }
+    }
+    members.extend(additions.into_iter().flatten());
+    // Create the temporary file exclusively, in the same directory as the target.
+    let (tmp, file) = (0u64..)
+        .find_map(|i| {
+            let p = parent.join(format!(".astrix-fw-{}-{i}.tmp", std::process::id()));
+            match File::create_new(&p) {
+                Ok(f) => Some(Ok((p, f))),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .unwrap()?;
+    let result = (|| {
+        file.set_permissions(archive.file.get_ref().metadata()?.permissions())?;
+        let mut out = BufWriter::new(file);
+        write_archive(&mut out, members, Some(&mut archive.file))?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
+        fs::rename(&tmp, path)?;
+        dir.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn bytes<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {

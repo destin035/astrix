@@ -1,0 +1,30 @@
+[Defines]
+  INF_VERSION = 1.30
+  BASE_NAME = BisonSec
+  FILE_GUID = A79581B9-8679-4027-8ADF-B13F030B2F7D
+  MODULE_TYPE = SEC
+  VERSION_STRING = 1.0
+  ENTRY_POINT = SecMain
+[Sources]
+  Entry.S
+  Sec.c
+[Packages]
+  BisonPkg/BisonPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  UefiCpuPkg/UefiCpuPkg.dec
+  OvmfPkg/OvmfPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  FdtLib
+  HobLib
+  MemoryAllocationLib
+  PrePiLib
+  PrePiHobListPointerLib
+  RiscVSbiLib
+  SerialPortLib
+[Guids]
+  gFdtHobGuid

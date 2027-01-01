@@ -1,6 +1,6 @@
 mod bison;
 mod riscv;
-pub(crate) use bison::RamImage;
+pub(crate) use bison::BootImage;
 use std::{
     collections::VecDeque,
     io,
@@ -97,9 +97,9 @@ pub(crate) struct Server {
     thread: Option<JoinHandle<()>>,
 }
 impl Server {
-    pub fn new(image: Arc<RamImage>) -> io::Result<Self> {
+    pub fn new(image: Arc<BootImage>) -> io::Result<Self> {
         let serial = Arc::new(Serial::default());
-        let thread = bison::start(&image, serial.clone())?;
+        let thread = bison::start(image, serial.clone())?;
         Ok(Self {
             serial,
             thread: Some(thread),

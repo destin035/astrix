@@ -1,7 +1,12 @@
+mod boot;
 mod bus;
+mod layout;
 mod ram;
+pub(crate) use boot::BootImage;
+use boot::BootSpi;
+use layout::{BOOT_SPI, DDR_CTRL, NOR_SIZE, ROM_SIZE, SRAM, SRAM_SIZE, XIP};
 use ram::Ram;
-pub(crate) use ram::RamImage;
+use std::sync::Arc;
 
 use super::Serial;
 use super::riscv::{Blocks, Bus, Hart, Isa};
@@ -11,14 +16,8 @@ use std::{
 };
 
 pub const RAM_SIZE: usize = 512 << 20;
-const RAM: u64 = 0x8000_0000;
-const ROM: u64 = 0x1000;
-const FDT: u64 = 0x2000;
-const DTB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bison.dtb"));
-// csrr a0,mhartid; lui a1,2; auipc t0,0; ld t0,16(t0); jr t0; padding; .dword RAM
-const RESET: [u32; 8] = [
-    0xf1402573, 0x000025b7, 0x00000297, 0x0102b283, 0x00028067, 0, RAM as u32, 0,
-];
+const RAM: u64 = layout::DDR as u64;
+const ROM: u64 = layout::ROM as u64;
 #[derive(Default)]
 struct Uart {
     ier: u8,
@@ -45,6 +44,10 @@ struct Plic {
 }
 struct Board {
     mem: Ram,
+    boot: Arc<BootImage>,
+    sram: Box<[u8]>,
+    spi: BootSpi,
+    ddr_ready: bool,
     uart: Uart,
     plic: Plic,
     started: Instant,
@@ -74,18 +77,18 @@ impl Board {
     }
 }
 pub(super) fn start(
-    image: &RamImage,
+    image: Arc<BootImage>,
     serial: std::sync::Arc<Serial>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let mem = image.map()?;
+    let mem = Ram::new()?;
     std::thread::Builder::new()
         .name("bison-hart".into())
         .spawn(move || {
-            run(mem, &serial);
+            run(mem, image, &serial);
             serial.close()
         })
 }
-fn run(mem: Ram, serial: &Serial) {
+fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
     // Timer interrupts use real time. Linux's default per-thread timer slack
     // coalesces short waits by tens of microseconds. Tighten only this hart's
     // timer slack without busy-spinning or changing the virtual clock.
@@ -98,6 +101,10 @@ fn run(mem: Ram, serial: &Serial) {
 
     let mut board = Board {
         mem,
+        boot,
+        sram: vec![0; SRAM_SIZE].into_boxed_slice(),
+        spi: BootSpi::default(),
+        ddr_ready: false,
         uart: Uart::default(),
         plic: Plic::default(),
         started: Instant::now(),
@@ -147,12 +154,16 @@ fn run(mem: Ram, serial: &Serial) {
 impl Bus for Board {
     #[cfg(target_arch = "x86_64")]
     fn native_ram(&mut self) -> Option<(u64, u64, u64)> {
-        Some((self.mem.as_mut_ptr() as u64, RAM, RAM_SIZE as u64))
+        self.ddr_ready
+            .then_some((self.mem.as_mut_ptr() as u64, RAM, RAM_SIZE as u64))
     }
 
     #[inline]
     fn fetch16(&mut self, p: u64) -> Option<u16> {
-        if self.ram(p) || (ROM..ROM + 32).contains(&p) {
+        if self.ram(p)
+            || p.wrapping_sub(ROM) < ROM_SIZE as u64
+            || p.wrapping_sub(XIP as u64) < NOR_SIZE as u64
+        {
             self.load(p, 2).map(|x| x as u16)
         } else {
             None
@@ -160,7 +171,8 @@ impl Bus for Board {
     }
     #[inline]
     fn ram(&self, p: u64) -> bool {
-        p.wrapping_sub(RAM) < RAM_SIZE as u64
+        (self.ddr_ready && p.wrapping_sub(RAM) < RAM_SIZE as u64)
+            || p.wrapping_sub(SRAM as u64) < SRAM_SIZE as u64
     }
     #[inline]
     fn load(&mut self, p: u64, n: u8) -> Option<u64> {

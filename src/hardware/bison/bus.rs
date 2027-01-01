@@ -163,7 +163,7 @@ impl Plic {
     }
 }
 #[inline]
-fn peek(bytes: &[u8], i: usize, n: u8) -> Option<u64> {
+pub(super) fn peek(bytes: &[u8], i: usize, n: u8) -> Option<u64> {
     Some(match n {
         1 => *bytes.get(i)? as u64,
         2 => u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?) as u64,
@@ -176,22 +176,29 @@ impl Board {
     #[inline]
     pub(super) fn load(&mut self, a: u64, n: u8) -> Option<u64> {
         let i = a.wrapping_sub(RAM);
-        if i < RAM_SIZE as u64 {
+        if self.ddr_ready && i < RAM_SIZE as u64 {
             return peek(&self.mem, i as usize, n);
         }
-        if (ROM..ROM + 32).contains(&a) {
-            let i = (a - ROM) as usize;
-            if i + (n as usize) > 32 {
-                return None;
-            }
-            let mut b = 0;
-            for j in 0..n as usize {
-                b |= u64::from(((RESET[(i + j) / 4] >> (((i + j) % 4) * 8)) & 255) as u8) << (j * 8)
-            }
-            return Some(b);
+        let rom = a.wrapping_sub(ROM);
+        if rom < ROM_SIZE as u64 {
+            return peek(&self.boot.rom, rom as usize, n);
         }
-        if (FDT..FDT + DTB.len() as u64).contains(&a) {
-            return peek(DTB, (a - FDT) as usize, n);
+        let sram = a.wrapping_sub(SRAM as u64);
+        if sram < SRAM_SIZE as u64 {
+            return peek(&self.sram, sram as usize, n);
+        }
+        let flash = a.wrapping_sub(XIP as u64);
+        if self.spi.enabled && flash < NOR_SIZE as u64 {
+            return self.boot.flash_read(flash as usize, n);
+        }
+        if a.wrapping_sub(BOOT_SPI as u64) < 16 && n == 4 {
+            return self
+                .spi
+                .read(a - BOOT_SPI as u64, &self.boot)
+                .map(u64::from);
+        }
+        if (a == DDR_CTRL as u64 || a == DDR_CTRL as u64 + 4) && n == 4 {
+            return Some(self.ddr_ready as u64);
         }
         Some(match a {
             0x10000000..=0x10000007 if n == 1 => u64::from(self.uart.read(a - 0x10000000)),
@@ -215,12 +222,26 @@ impl Board {
     #[inline]
     pub(super) fn store(&mut self, a: u64, n: u8, v: u64) -> Option<()> {
         let i = a.wrapping_sub(RAM);
-        if i < RAM_SIZE as u64 {
+        if self.ddr_ready && i < RAM_SIZE as u64 {
             let i = i as usize;
             let b = v.to_le_bytes();
             self.mem
                 .get_mut(i..i + n as usize)?
                 .copy_from_slice(&b[..n as usize]);
+            return Some(());
+        }
+        let sram = a.wrapping_sub(SRAM as u64);
+        if sram < SRAM_SIZE as u64 {
+            self.sram
+                .get_mut(sram as usize..sram as usize + n as usize)?
+                .copy_from_slice(&v.to_le_bytes()[..n as usize]);
+            return Some(());
+        }
+        if a.wrapping_sub(BOOT_SPI as u64) < 16 && n == 4 {
+            return self.spi.write(a - BOOT_SPI as u64, v as u32);
+        }
+        if a == DDR_CTRL as u64 && n == 4 {
+            self.ddr_ready |= v & 1 != 0;
             return Some(());
         }
         match a {

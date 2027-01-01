@@ -16,6 +16,13 @@
   };
   soc {
     compatible = "simple-bus"; #address-cells = <2>; #size-cells = <2>; ranges;
+    sram@8000000 { compatible = "mmio-sram"; reg = <0 0x8000000 0 0x40000>; };
+    spi@10001000 {
+      compatible = "astrix,bison-boot-spi"; reg = <0 0x10001000 0 0x10>, <0 0x20000000 0 0x1000000>;
+      reg-names = "control", "xip"; #address-cells = <1>; #size-cells = <0>;
+      flash@0 { compatible = "jedec,spi-nor"; reg = <0>; spi-max-frequency = <50000000>; };
+    };
+    memory-controller@10002000 { compatible = "astrix,bison-ddr"; reg = <0 0x10002000 0 8>; };
     clint@2000000 {
       compatible = "sifive,clint0","riscv,clint0"; reg = <0 0x2000000 0 0x10000>;
       interrupts-extended = <&cpu_intc 3 &cpu_intc 7>;

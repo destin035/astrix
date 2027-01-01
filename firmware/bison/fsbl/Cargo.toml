@@ -1,0 +1,12 @@
+[package]
+name = "bison-fsbl"
+version = "0.0.0"
+edition = "2024"
+publish = false
+build = "../link.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

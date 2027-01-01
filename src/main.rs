@@ -16,6 +16,7 @@ Usage:
   astrix stop
   astrix status
   astrix firmware create <package> <key>=<file>...
+  astrix firmware update <package> <key>=<file>...
   astrix firmware list <package>
   astrix firmware extract <package> [<key> [<output>]]
   astrix server create [--name <name>]
@@ -31,6 +32,7 @@ enum Command<'a> {
         firmware: Option<&'a str>,
     },
     FirmwareCreate(&'a str, &'a [&'a str]),
+    FirmwareUpdate(&'a str, &'a [&'a str]),
     FirmwareList(&'a str),
     FirmwareExtract(&'a str, Option<&'a str>, Option<&'a str>),
     Stop,
@@ -74,6 +76,9 @@ impl<'a> Command<'a> {
             }
             ["firmware", "create", package, specs @ ..] if !specs.is_empty() => {
                 Some(Self::FirmwareCreate(package, specs))
+            }
+            ["firmware", "update", package, specs @ ..] if !specs.is_empty() => {
+                Some(Self::FirmwareUpdate(package, specs))
             }
             ["firmware", "list", package] => Some(Self::FirmwareList(package)),
             ["firmware", "extract", package] => Some(Self::FirmwareExtract(package, None, None)),
@@ -119,13 +124,27 @@ fn main() -> ExitCode {
     };
     let result = match cmd {
         Command::Start {
-            foreground: true,
+            foreground,
             firmware,
-        } => runtime::serve(firmware.map(Path::new)),
-        Command::Start {
-            foreground: false,
-            firmware,
-        } => runtime::start(firmware.map(Path::new)),
+        } => {
+            let default = Path::new("astrix.fw");
+            let path = match firmware {
+                Some(p) => Ok(Some(Path::new(p))),
+                None => match default.symlink_metadata() {
+                    Ok(_) => Ok(Some(default)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e),
+                },
+            };
+            path.and_then(|p| {
+                if foreground {
+                    runtime::serve(p)
+                } else {
+                    runtime::start(p)
+                }
+            })
+        }
+        Command::FirmwareUpdate(path, entries) => firmware::update(Path::new(path), entries),
         Command::FirmwareCreate(path, entries) => firmware::create(Path::new(path), entries),
         Command::FirmwareList(path) => firmware::list(Path::new(path)),
         Command::FirmwareExtract(path, key, output) => {
