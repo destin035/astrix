@@ -43,6 +43,8 @@ GCC: *_*_RISCV64_DLINK_FLAGS = -z common-page-size=0x1000
 
 !include OvmfPkg/RiscVVirt/RiscVVirt.dsc.inc
 [LibraryClasses.common]
+  DmaLib|EmbeddedPkg/Library/CoherentDmaLib/CoherentDmaLib.inf
+  NonDiscoverableDeviceRegistrationLib|MdeModulePkg/Library/NonDiscoverableDeviceRegistrationLib/NonDiscoverableDeviceRegistrationLib.inf
   TimerLib|UefiCpuPkg/Library/BaseRiscV64CpuTimerLib/BaseRiscV64CpuTimerLib.inf
   PlatformBootManagerLib|BisonPkg/BootManager/BootManager.inf
   PlatformHookLib|MdeModulePkg/Library/BasePlatformHookLibNull/BasePlatformHookLibNull.inf
@@ -58,6 +60,8 @@ GCC: *_*_RISCV64_DLINK_FLAGS = -z common-page-size=0x1000
   gEfiMdeModulePkgTokenSpaceGuid.PcdConOutGopSupport|TRUE
   gEfiMdeModulePkgTokenSpaceGuid.PcdConOutUgaSupport|FALSE
 [PcdsFixedAtBuild.common]
+  gEmbeddedTokenSpaceGuid.PcdDmaDeviceOffset|0
+  gEmbeddedTokenSpaceGuid.PcdDmaDeviceLimit|0xffffffff
   gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|TRUE
   gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x07
   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
@@ -138,4 +142,11 @@ GCC: *_*_RISCV64_DLINK_FLAGS = -z common-page-size=0x1000
   }
   MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
   MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+  BisonPkg/MmcPlatform/MmcPlatform.inf
+  MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
+  MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
+  MdeModulePkg/Bus/Sd/EmmcDxe/EmmcDxe.inf
+  MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+  MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+  FatPkg/EnhancedFatDxe/Fat.inf
   MdeModulePkg/Universal/BdsDxe/BdsDxe.inf

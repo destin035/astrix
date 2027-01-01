@@ -137,6 +137,14 @@ impl Hart {
             generation: 0,
         }
     }
+    // Other bus masters can invalidate a physical LR/SC reservation.
+    pub fn external_store(&mut self, addr: u64, len: usize) {
+        if self.reservation.is_some_and(|(p, n)| {
+            addr < p.saturating_add(u64::from(n)) && p < addr.saturating_add(len as u64)
+        }) {
+            self.reservation = None;
+        }
+    }
     pub fn context_changed(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
     }

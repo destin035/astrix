@@ -14,6 +14,7 @@
       };
     };
   };
+  mmcclk: mmc-clock { compatible = "fixed-clock"; #clock-cells = <0>; clock-frequency = <52000000>; };
   soc {
     compatible = "simple-bus"; #address-cells = <2>; #size-cells = <2>; ranges;
     sram@8000000 { compatible = "mmio-sram"; reg = <0 0x8000000 0 0x40000>; };
@@ -29,9 +30,13 @@
     };
     plic: interrupt-controller@c000000 {
       compatible = "sifive,plic-1.0.0","riscv,plic0"; #address-cells = <0>; #interrupt-cells = <1>;
-      interrupt-controller; reg = <0 0xc000000 0 0x4000000>; riscv,ndev = <1>;
+      interrupt-controller; reg = <0 0xc000000 0 0x4000000>; riscv,ndev = <2>;
       interrupts-extended = <&cpu_intc 11 &cpu_intc 9>;
     };
+    sdhci@10020000 { compatible = "snps,dwcmshc-sdhci"; reg = <0 0x10020000 0 0x1000>;
+      interrupt-parent = <&plic>; interrupts = <2>; clocks = <&mmcclk>, <&mmcclk>;
+      clock-names = "core", "bus"; bus-width = <8>; max-frequency = <52000000>;
+      non-removable; no-sdio; no-sd; cap-mmc-highspeed; dma-coherent; };
     serial@10000000 { compatible = "ns16550a"; reg = <0 0x10000000 0 0x100>; reg-io-width = <1>;
       clock-frequency = <1843200>; interrupt-parent = <&plic>; interrupts = <1>; };
   };

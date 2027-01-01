@@ -1,7 +1,9 @@
 mod boot;
 mod bus;
+mod emmc;
 mod layout;
 mod ram;
+mod sdhci;
 pub(crate) use boot::BootImage;
 use boot::BootSpi;
 use layout::{BOOT_SPI, DDR_CTRL, NOR_SIZE, ROM_SIZE, SRAM, SRAM_SIZE, XIP};
@@ -36,17 +38,19 @@ struct Uart {
 }
 #[derive(Default)]
 struct Plic {
-    priority: u32,
+    priority: [u32; 3],
     enabled: [u32; 2],
     threshold: [u32; 2],
-    pending: bool,
-    claimed: bool,
+    pending: u32,
+    claimed: u32,
 }
 struct Board {
     mem: Ram,
     boot: Arc<BootImage>,
     sram: Box<[u8]>,
     spi: BootSpi,
+    mmc: emmc::Emmc,
+    sdhci: sdhci::DwMshc,
     ddr_ready: bool,
     uart: Uart,
     plic: Plic,
@@ -66,9 +70,20 @@ impl Board {
         if was != self.uart.rx.len() {
             self.uart.rearm_rx();
         }
-        if self.uart.iir() & 1 == 0 && !self.plic.claimed {
-            self.plic.pending = true;
+        if let Some(deadline) = self.sdhci.deadline() {
+            let now = self.time();
+            if now >= deadline {
+                let ddr = if self.ddr_ready {
+                    &mut self.mem[..]
+                } else {
+                    &mut []
+                };
+                self.sdhci
+                    .tick(&mut self.mmc, ddr, now, |a, n| h.external_store(a, n));
+            }
         }
+        let levels = u32::from(self.uart.iir() & 1 == 0) << 1 | u32::from(self.sdhci.irq()) << 2;
+        self.plic.pending |= levels & !self.plic.claimed;
         h.devices = (u64::from(self.msip) << 3)
             | (u64::from(self.time() >= self.mtimecmp) << 7)
             | (u64::from(self.plic.irq(0)) << 11)
@@ -101,6 +116,8 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
 
     let mut board = Board {
         mem,
+        mmc: emmc::Emmc::new(boot.emmc.clone()),
+        sdhci: sdhci::DwMshc::new(),
         boot,
         sram: vec![0; SRAM_SIZE].into_boxed_slice(),
         spi: BootSpi::default(),
@@ -142,6 +159,11 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
                     .and_then(|t| t.checked_duration_since(Instant::now()))
                 {
                     until = until.min(t)
+                }
+                if let Some(t) = board.sdhci.deadline() {
+                    until = until.min(Duration::from_nanos(
+                        t.saturating_sub(board.time()).saturating_mul(100).max(1),
+                    ));
                 }
                 serial.idle(sequence, until);
                 continue;

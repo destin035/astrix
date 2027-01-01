@@ -44,6 +44,7 @@ impl Registry {
                     "bison.opensbi",
                     "bison.uefi",
                     "bison.dtb",
+                    "bison.emmc",
                 ]
                 .contains(&k.as_str())
             });

@@ -85,6 +85,10 @@ VOID EFIAPI NORETURN BisonSec (UINTN Hart, VOID *Fdt)
                               EFI_RESOURCE_ATTRIBUTE_PRESENT | EFI_RESOURCE_ATTRIBUTE_INITIALIZED |
                                   EFI_RESOURCE_ATTRIBUTE_UNCACHEABLE,
                               SSI_BASE, 0x1000);
+  BuildResourceDescriptorHob (EFI_RESOURCE_MEMORY_MAPPED_IO,
+                              EFI_RESOURCE_ATTRIBUTE_PRESENT | EFI_RESOURCE_ATTRIBUTE_INITIALIZED |
+                                  EFI_RESOURCE_ATTRIBUTE_UNCACHEABLE,
+                              EMMC_BASE, 0x1000);
   SetBootMode (BOOT_WITH_FULL_CONFIGURATION);
 
   Pages = EFI_SIZE_TO_PAGES (FdtTotalSize (Fdt));

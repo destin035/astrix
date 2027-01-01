@@ -14,14 +14,19 @@ BOOTROM := $(OUT)/bootrom.bin
 FSBL := $(OUT)/fsbl.bin
 DTB := $(OUT)/bison.dtb
 UEFI := $(OUT)/uefi.fd
+EMMC := $(OUT)/emmc.img
 OPENSBI := bison/opensbi/fw_dynamic.bin
 
-.PHONY: all bison bootrom fsbl dtb uefi
+.PHONY: all bison bootrom fsbl dtb uefi emmc
 all bison: $(PKG)
 bootrom: $(BOOTROM)
 fsbl: $(FSBL)
 dtb: $(DTB)
 uefi: $(UEFI)
+emmc: $(EMMC)
+
+$(EMMC): $(shell find bison/yocto -type f) | $(OUT)
+	bash bison/yocto/build.sh "$@"
 
 $(OUT):
 	mkdir -p "$@"
@@ -47,9 +52,9 @@ $(UEFI): $(shell find bison/edk2 -type f) Makefile | $(OUT)
 $(ASTRIX): $(shell find ../src -name '*.rs') ../Cargo.toml ../Cargo.lock
 	cd "$(ROOT)" && cargo build --release
 
-$(PKG): $(BOOTROM) $(FSBL) $(OPENSBI) $(UEFI) $(DTB) $(ASTRIX)
+$(PKG): $(BOOTROM) $(FSBL) $(OPENSBI) $(UEFI) $(DTB) $(EMMC) $(ASTRIX)
 	@set -e; d=$$(mktemp -d "$(ROOT)/.astrix-fw-XXXXXX"); trap 'rm -r "$$d"' EXIT; \
-	"$(ASTRIX)" firmware create "$$d/astrix.fw" bison.bootrom="$(BOOTROM)" bison.fsbl="$(FSBL)" bison.opensbi="$(OPENSBI)" bison.uefi="$(UEFI)" bison.dtb="$(DTB)"; \
+	"$(ASTRIX)" firmware create "$$d/astrix.fw" bison.bootrom="$(BOOTROM)" bison.fsbl="$(FSBL)" bison.opensbi="$(OPENSBI)" bison.uefi="$(UEFI)" bison.dtb="$(DTB)" bison.emmc="$(EMMC)"; \
 	mv "$$d/astrix.fw" "$@"
 
 # Maintainer-only rebuild of the checked-in generic FW_DYNAMIC image.

@@ -1,0 +1,21 @@
+[Defines]
+ INF_VERSION = 0x0001001B
+ BASE_NAME = BisonMmcPlatform
+ FILE_GUID = 6d4915bd-5a31-4507-a922-0d4f0ce78d21
+ MODULE_TYPE = DXE_DRIVER
+ ENTRY_POINT = PublishHostPeripherals
+[Sources]
+ MmcPlatform.c
+[Packages]
+ MdePkg/MdePkg.dec
+ MdeModulePkg/MdeModulePkg.dec
+ EmbeddedPkg/EmbeddedPkg.dec
+ BisonPkg/BisonPkg.dec
+[LibraryClasses]
+ NonDiscoverableDeviceRegistrationLib
+ UefiBootServicesTableLib
+ UefiDriverEntryPoint
+[Guids]
+ gEdkiiPlatformHasDeviceTreeGuid
+[Depex]
+ TRUE

@@ -5,6 +5,7 @@ use std::io;
 pub(crate) struct BootImage {
     pub(super) rom: Box<[u8]>,
     nor: Box<[u8]>,
+    pub(super) emmc: std::sync::Arc<crate::firmware::Image>,
 }
 impl BootImage {
     pub fn assemble(images: &Images) -> io::Result<Self> {
@@ -12,17 +13,17 @@ impl BootImage {
             let data = images
                 .get(key)
                 .ok_or_else(|| io::Error::other(format!("missing firmware component: {key}")))?;
-            if data.is_empty() || data.len() > limit {
+            if data.len() == 0 || data.len() > limit {
                 Err(io::Error::other(format!(
                     "{key} must be nonempty and at most {limit} bytes"
                 )))
             } else {
-                Ok(data)
+                data.unpack()
             }
         };
         let init = component("bison.bootrom", ROM_SIZE)?;
         let mut rom = vec![0xff; ROM_SIZE].into_boxed_slice();
-        rom[..init.len()].copy_from_slice(init);
+        rom[..init.len()].copy_from_slice(&init);
         let mut nor = vec![0u8; HEADER];
         nor[..4].copy_from_slice(&MAGIC.to_le_bytes());
         nor[4..8].copy_from_slice(&(KINDS as u32).to_le_bytes());
@@ -46,9 +47,17 @@ impl BootImage {
                 nor[desc + i * 4..desc + i * 4 + 4].copy_from_slice(&(field as u32).to_le_bytes());
             }
             nor.resize(offset, 0xff);
-            nor.extend_from_slice(data);
+            nor.extend_from_slice(&data);
+        }
+        let emmc = images
+            .get("bison.emmc")
+            .ok_or_else(|| io::Error::other("missing firmware component: bison.emmc"))?
+            .clone();
+        if emmc.len() != super::emmc::SIZE {
+            return Err(io::Error::other("bison.emmc must be a 512 MiB disk image"));
         }
         Ok(Self {
+            emmc,
             rom,
             nor: nor.into_boxed_slice(),
         })

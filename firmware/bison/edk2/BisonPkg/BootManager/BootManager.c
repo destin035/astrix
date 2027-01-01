@@ -120,6 +120,7 @@ VOID EFIAPI PlatformBootManagerBeforeConsole (VOID)
 VOID EFIAPI PlatformBootManagerAfterConsole (VOID)
 {
   EfiBootManagerConnectAll ();
+  EfiBootManagerRefreshAllBootOption ();
   PlatformRegisterFvBootOption (&gUefiShellFileGuid, L"Astrix UEFI Shell", LOAD_OPTION_ACTIVE);
 }
 VOID EFIAPI PlatformBootManagerWaitCallback (UINT16 Seconds) { (VOID) Seconds; }

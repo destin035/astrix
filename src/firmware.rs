@@ -5,9 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAGIC: &[u8; 8] = b"ASTRIXFW";
+mod lz4;
+pub(crate) const BLOCK: usize = 64 * 1024;
+const MAGIC: &[u8; 8] = b"ASTRIXBZ";
 const HEADER_LEN: u64 = 12;
-const ENTRY_FIXED_LEN: u64 = 18;
+const ENTRY_FIXED_LEN: u64 = 10;
 const MAX_KEY_LEN: usize = 251;
 
 // A key is a single filename component; reserve space for the ".bin" suffix.
@@ -57,9 +59,15 @@ fn copy_bytes(input: &mut impl Read, output: &mut impl Write, length: u64) -> io
     Ok(())
 }
 
+struct Block {
+    offset: u64,
+    stored: u32,
+}
 struct Entry {
+    blocks: Vec<Block>,
     key: String,
     offset: u64,
+    stored: u64,
     length: u64,
 }
 
@@ -67,7 +75,6 @@ impl Entry {
     fn write(&self, output: &mut impl Write) -> io::Result<()> {
         output.write_all(&(self.key.len() as u16).to_le_bytes())?;
         output.write_all(self.key.as_bytes())?;
-        output.write_all(&self.offset.to_le_bytes())?;
         output.write_all(&self.length.to_le_bytes())
     }
 }
@@ -98,8 +105,10 @@ fn inputs(specs: &[&str]) -> io::Result<Vec<Input>> {
         let length = file.metadata()?.len();
         result.push(Input {
             entry: Entry {
+                blocks: Vec::new(),
                 key: key.into(),
                 offset: 0,
+                stored: 0,
                 length,
             },
             source: Source::File(file),
@@ -109,35 +118,42 @@ fn inputs(specs: &[&str]) -> io::Result<Vec<Input>> {
 }
 fn write_archive(
     out: &mut BufWriter<File>,
-    mut members: Vec<Input>,
+    members: Vec<Input>,
     mut old: Option<&mut BufReader<File>>,
 ) -> io::Result<()> {
     let count = u32::try_from(members.len()).map_err(|_| invalid("too many firmware images"))?;
-    let mut offset = members.iter().try_fold(HEADER_LEN, |n, m| {
-        n.checked_add(ENTRY_FIXED_LEN + m.entry.key.len() as u64)
-            .ok_or_else(|| invalid("package too large"))
-    })?;
     out.write_all(MAGIC)?;
     out.write_all(&count.to_le_bytes())?;
-    for m in &mut members {
-        m.entry.offset = offset;
-        offset = offset
-            .checked_add(m.entry.length)
-            .ok_or_else(|| invalid("package too large"))?;
-        m.entry.write(out)?;
-    }
+    let mut raw = vec![0; BLOCK];
+    let mut coded = Vec::with_capacity(BLOCK);
+    let mut table = vec![0; 1 << 16];
     for m in members {
+        m.entry.write(out)?;
         match m.source {
             Source::File(mut file) => {
-                copy_bytes(&mut file, out, m.entry.length)?;
+                let mut left = m.entry.length;
+                while left > 0 {
+                    let n = left.min(BLOCK as u64) as usize;
+                    let block = &mut raw[..n];
+                    file.read_exact(block)?;
+                    let payload = if block.iter().all(|&b| b == 0) {
+                        &[][..]
+                    } else {
+                        lz4::encode(block, &mut table, &mut coded);
+                        if coded.len() < n { &coded } else { &*block }
+                    };
+                    out.write_all(&(payload.len() as u32).to_le_bytes())?;
+                    out.write_all(payload)?;
+                    left -= n as u64;
+                }
                 if file.metadata()?.len() != m.entry.length {
-                    return Err(invalid(format!("image size changed: {}", m.entry.key)));
+                    return Err(invalid("input size changed"));
                 }
             }
             Source::Previous(offset) => {
                 let f = old.as_deref_mut().expect("existing archive");
                 f.seek(SeekFrom::Start(offset))?;
-                copy_bytes(f, out, m.entry.length)?;
+                copy_bytes(f, out, m.entry.stored)?;
             }
         }
     }
@@ -256,21 +272,40 @@ impl Archive {
                     "duplicate or invalid firmware key: {key:?}"
                 )));
             }
+            let length = u64::from_le_bytes(bytes(&mut file)?);
+            let offset = file.stream_position()?;
+            if length.div_ceil(BLOCK as u64) > size.saturating_sub(offset) / 4 {
+                return Err(invalid("invalid block count"));
+            }
+            let mut blocks = Vec::new();
+            let mut left = length;
+            while left > 0 {
+                let n = left.min(BLOCK as u64);
+                let stored = u32::from_le_bytes(bytes(&mut file)?) as u64;
+                if stored > n {
+                    return Err(invalid("invalid stored block length"));
+                }
+                blocks.push(Block {
+                    offset: file.stream_position()?,
+                    stored: stored as u32,
+                });
+                file.seek_relative(stored as i64)?;
+                left -= n;
+            }
+            let end = file.stream_position()?;
+            if end > size {
+                return Err(invalid("truncated block"));
+            }
             entries.push(Entry {
+                blocks,
                 key,
-                offset: u64::from_le_bytes(bytes(&mut file)?),
-                length: u64::from_le_bytes(bytes(&mut file)?),
+                offset,
+                length,
+                stored: end - offset,
             });
         }
-        let mut next = file.stream_position()?;
-        for entry in &entries {
-            if entry.offset != next || entry.length > size.saturating_sub(next) {
-                return Err(invalid(format!("invalid image bounds for {}", entry.key)));
-            }
-            next += entry.length;
-        }
-        if next != size {
-            return Err(invalid("unexpected data after firmware images"));
+        if file.stream_position()? != size {
+            return Err(invalid("unexpected trailing data"));
         }
         Ok(Self { file, entries })
     }
@@ -311,26 +346,100 @@ pub(super) fn extract(path: &Path, key: Option<&str>, output: Option<&Path>) -> 
     for (entry, path) in selected {
         archive.file.seek(SeekFrom::Start(entry.offset))?;
         new_output(&path, |out| {
-            copy_bytes(&mut archive.file, out, entry.length)
+            let mut raw = vec![0; BLOCK];
+            let mut left = entry.length;
+            while left > 0 {
+                let n = left.min(BLOCK as u64) as usize;
+                let block = read_block(&mut archive.file, n)?;
+                fill_block(&block, &mut raw[..n])?;
+                out.write_all(&raw[..n])?;
+                left -= n as u64;
+            }
+            Ok(())
         })?;
     }
     Ok(())
 }
 
-pub(super) type Images = BTreeMap<String, Box<[u8]>>;
-
-pub(super) fn load(path: &Path) -> io::Result<Images> {
-    let mut archive = Archive::open(path)?;
-    let mut images = Images::new();
-    for entry in archive.entries {
-        // The index requires contiguous payloads in this order. Keep one
-        // immutable copy in the service; the source file may change or vanish.
-        let mut data = Vec::new();
-        let length =
-            usize::try_from(entry.length).map_err(|_| invalid("image too large for this host"))?;
-        data.try_reserve_exact(length).map_err(io::Error::other)?;
-        copy_bytes(&mut archive.file, &mut data, entry.length)?;
-        images.insert(entry.key, data.into_boxed_slice());
+use std::sync::Arc;
+pub(super) type Images = BTreeMap<String, Arc<Image>>;
+pub(crate) struct Image {
+    length: usize,
+    blocks: Vec<Block>,
+    file: Arc<File>,
+}
+impl Image {
+    pub fn len(&self) -> usize {
+        self.length
     }
-    Ok(images)
+    pub fn block(&self, idx: usize, out: &mut [u8], scratch: &mut Vec<u8>) -> io::Result<()> {
+        let offset = idx
+            .checked_mul(BLOCK)
+            .filter(|p| *p < self.length)
+            .ok_or_else(|| invalid("image block outside range"))?;
+        let n = (self.length - offset).min(BLOCK);
+        if out.len() != n {
+            return Err(invalid("wrong output length"));
+        }
+        use std::os::unix::fs::FileExt;
+        let block = &self.blocks[idx];
+        match block.stored as usize {
+            0 => out.fill(0),
+            stored if stored == n => self.file.read_exact_at(out, block.offset)?,
+            stored => {
+                scratch.resize(stored, 0);
+                self.file.read_exact_at(scratch, block.offset)?;
+                fill_block(scratch, out)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn unpack(&self) -> io::Result<Vec<u8>> {
+        let mut out = vec![0; self.length];
+        let mut scratch = Vec::new();
+        for (i, b) in out.chunks_mut(BLOCK).enumerate() {
+            self.block(i, b, &mut scratch)?;
+        }
+        Ok(out)
+    }
+}
+fn read_block(input: &mut impl Read, n: usize) -> io::Result<Box<[u8]>> {
+    let size = u32::from_le_bytes(bytes(input)?) as usize;
+    if size > n {
+        return Err(invalid("invalid block length"));
+    }
+    let mut b = vec![0; size].into_boxed_slice();
+    input.read_exact(&mut b)?;
+    Ok(b)
+}
+fn fill_block(b: &[u8], out: &mut [u8]) -> io::Result<()> {
+    if b.is_empty() {
+        out.fill(0);
+    } else if b.len() == out.len() {
+        out.copy_from_slice(b);
+    } else if lz4::decode(b, out).is_none() {
+        return Err(invalid("invalid LZ4 block"));
+    }
+    Ok(())
+}
+pub(super) fn load(path: &Path) -> io::Result<Images> {
+    let archive = Archive::open(path)?;
+    // update() replaces the directory entry atomically. One shared open file
+    // pins this package revision even if it is replaced or removed.
+    let file = Arc::new(archive.file.into_inner());
+    archive
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let length = usize::try_from(entry.length).map_err(|_| invalid("image too large"))?;
+            Ok((
+                entry.key,
+                Arc::new(Image {
+                    length,
+                    blocks: entry.blocks,
+                    file: file.clone(),
+                }),
+            ))
+        })
+        .collect()
 }

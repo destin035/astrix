@@ -118,47 +118,55 @@ impl Uart {
     }
 }
 impl Plic {
+    fn best(&self, c: usize, threshold: u32) -> u32 {
+        let bits = self.enabled[c] & self.pending & !self.claimed;
+        let mut best = 0;
+        for i in 1..=2 {
+            if bits & (1 << i) != 0
+                && self.priority[i] > threshold
+                && self.priority[i] > self.priority[best]
+            {
+                best = i;
+            }
+        }
+        best as u32
+    }
     pub(super) fn irq(&self, c: usize) -> bool {
-        self.pending
-            && !self.claimed
-            && self.priority > self.threshold[c]
-            && self.enabled[c] & 2 != 0
+        self.best(c, self.threshold[c]) != 0
     }
     fn read(&mut self, o: u64) -> u32 {
         match o {
-            4 => self.priority,
-            0x1000 => u32::from(self.pending) << 1,
+            4 | 8 => self.priority[(o / 4) as usize],
+            0x1000 => self.pending,
             0x2000 => self.enabled[0],
             0x2080 => self.enabled[1],
             0x200000 => self.threshold[0],
             0x201000 => self.threshold[1],
             0x200004 | 0x201004 => {
-                let c = ((o - 0x200004) >> 12) as usize;
-                if self.pending && !self.claimed && self.enabled[c] & 2 != 0 && self.priority != 0 {
-                    self.pending = false;
-                    self.claimed = true;
-                    1
-                } else {
-                    0
+                let id = self.best(((o - 0x200004) >> 12) as usize, 0);
+                if id != 0 {
+                    self.pending &= !(1 << id);
+                    self.claimed |= 1 << id;
                 }
+                id
             }
             _ => 0,
         }
     }
     fn write(&mut self, o: u64, v: u32) {
         match o {
-            4 => self.priority = v & 7,
-            0x2000 => self.enabled[0] = v & 2,
-            0x2080 => self.enabled[1] = v & 2,
+            4 | 8 => self.priority[(o / 4) as usize] = v & 7,
+            0x2000 => self.enabled[0] = v & 6,
+            0x2080 => self.enabled[1] = v & 6,
             0x200000 => self.threshold[0] = v & 7,
             0x201000 => self.threshold[1] = v & 7,
             0x200004 | 0x201004 => {
                 let c = ((o - 0x200004) >> 12) as usize;
-                if v == 1 && self.enabled[c] & 2 != 0 {
-                    self.claimed = false
+                if (1..=2).contains(&v) && self.enabled[c] & (1 << v) != 0 {
+                    self.claimed &= !(1 << v);
                 }
             }
-            _ => {}
+            _ => (),
         }
     }
 }
@@ -175,6 +183,12 @@ pub(super) fn peek(bytes: &[u8], i: usize, n: u8) -> Option<u64> {
 impl Board {
     #[inline]
     pub(super) fn load(&mut self, a: u64, n: u8) -> Option<u64> {
+        if a.wrapping_sub(0x10020000) < 0x1000 && matches!(n, 1 | 2 | 4) {
+            return Some(
+                self.sdhci
+                    .read(&mut self.mmc, (a - 0x10020000) as u32, n as usize),
+            );
+        }
         let i = a.wrapping_sub(RAM);
         if self.ddr_ready && i < RAM_SIZE as u64 {
             return peek(&self.mem, i as usize, n);
@@ -221,6 +235,12 @@ impl Board {
     }
     #[inline]
     pub(super) fn store(&mut self, a: u64, n: u8, v: u64) -> Option<()> {
+        if a.wrapping_sub(0x10020000) < 0x1000 && matches!(n, 1 | 2 | 4) {
+            let now = self.time();
+            self.sdhci
+                .write(&mut self.mmc, (a - 0x10020000) as u32, n as usize, v, now);
+            return Some(());
+        }
         let i = a.wrapping_sub(RAM);
         if self.ddr_ready && i < RAM_SIZE as u64 {
             let i = i as usize;

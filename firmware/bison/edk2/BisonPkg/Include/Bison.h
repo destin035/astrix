@@ -3,6 +3,7 @@
 #define HOST_UEFI       0x80800000
 #define HOST_UEFI_SIZE  0x00400000
 #define UART_BASE       0x10000000
+#define EMMC_BASE       0x10020000
 #define SSI_BASE        0x10001000
 #define HOST_STACK      0x9fff0000
 #define HOST_STACK_SIZE 0x10000
