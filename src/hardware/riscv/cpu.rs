@@ -1,13 +1,12 @@
 use super::{decode::Ins, *};
 const BLOCK_LEN: usize = 16;
 #[derive(Clone, Copy)]
-struct Block {
+pub(super) struct Block {
     epoch: u64,
     fetch_satp: u64,
     fetch_mode: u8,
     start: u64,
     len: usize,
-    seen: bool,
     ops: [Ins; BLOCK_LEN],
 }
 pub(in crate::hardware) struct Blocks(
@@ -24,7 +23,6 @@ impl Blocks {
                     fetch_mode: 3,
                     start: 1,
                     len: 0,
-                    seen: false,
                     ops: [Ins::default(); BLOCK_LEN]
                 };
                 1024
@@ -34,22 +32,24 @@ impl Blocks {
             super::native::Pool::new(),
         )
     }
-    fn get<'a>(blocks: &'a mut [Block], h: &mut Hart, b: &mut impl Bus) -> Res<(&'a [Ins], bool)> {
+    pub(super) fn get<'a>(
+        blocks: &'a mut [Block],
+        h: &mut Hart,
+        b: &mut impl Bus,
+    ) -> Res<&'a [Ins]> {
         let start = h.pc;
         let i =
             ((start >> 1) ^ (start >> 12) ^ (u64::from(h.mode) << 8)) as usize & (blocks.len() - 1);
         let entry = &mut blocks[i];
         if entry.len == 0
             || entry.start != start
-            || entry.epoch != h.generation
+            || entry.epoch != h.decode_epoch()
             || entry.fetch_mode != h.mode
             || entry.fetch_satp != h.fetch_satp()
         {
             Self::fill(entry, h, b, start)?
         }
-        let hot = entry.seen;
-        entry.seen = true;
-        Ok((&entry.ops[..entry.len], hot))
+        Ok(&entry.ops[..entry.len])
     }
     #[cold]
     fn fill(e: &mut Block, h: &mut Hart, b: &mut impl Bus, start: u64) -> Res<()> {
@@ -74,10 +74,9 @@ impl Blocks {
             pc = pc.wrapping_add(ins.len as u64);
         }
         e.start = start;
-        e.epoch = h.generation;
+        e.epoch = h.decode_epoch();
         e.fetch_mode = h.mode;
         e.fetch_satp = h.fetch_satp();
-        e.seen = false;
         Ok(())
     }
 }
@@ -105,6 +104,13 @@ pub(in crate::hardware) struct Hart {
     #[cfg(target_arch = "x86_64")]
     native_access: Option<(usize, u64, u64)>,
     pub(super) generation: u64,
+    pub(super) instruction_fence: u64,
+    pub(super) mapping_fence: u64,
+    // A local fence must cover a previously cached superpage as a whole,
+    // even when the fast TLB represents it with individual 4 KiB entries.
+    pub(super) superpages: [std::collections::HashSet<u64>; 2],
+    #[cfg(target_arch = "x86_64")]
+    pending_fence: Option<u64>,
 }
 
 impl Hart {
@@ -135,6 +141,11 @@ impl Hart {
             #[cfg(target_arch = "x86_64")]
             native_access: None,
             generation: 0,
+            instruction_fence: 0,
+            mapping_fence: 0,
+            superpages: Default::default(),
+            #[cfg(target_arch = "x86_64")]
+            pending_fence: None,
         }
     }
     // Other bus masters can invalidate a physical LR/SC reservation.
@@ -149,11 +160,41 @@ impl Hart {
         self.epoch = self.epoch.wrapping_add(1);
     }
     pub fn flush_i(&mut self) {
+        self.instruction_fence = self.instruction_fence.wrapping_add(1);
+        self.flush();
+    }
+    pub fn flush(&mut self) {
+        self.superpages.iter_mut().for_each(|s| s.clear());
+        self.mapping_fence = self.mapping_fence.wrapping_add(1);
         self.context_changed();
         self.generation = self.generation.wrapping_add(1);
     }
-    pub fn flush(&mut self) {
-        self.flush_i();
+    pub(super) fn fence_address(&mut self, va: u64) {
+        if self.superpages[0].contains(&(va >> 21)) || self.superpages[1].contains(&(va >> 30)) {
+            self.flush();
+            return;
+        }
+        let vpn = va >> 12;
+        for tlb in self.tlb.iter_mut() {
+            let e = &mut tlb[vpn as usize & 255];
+            if e.vpn == vpn {
+                e.vpn = u64::MAX;
+            }
+        }
+        // Includes decoded instructions straddling a page boundary.
+        self.generation = self.generation.wrapping_add(1);
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.pending_fence = Some(va);
+        }
+    }
+    #[inline]
+    fn decode_epoch(&self) -> u64 {
+        if self.fetch_satp() >> 60 == 0 {
+            self.instruction_fence
+        } else {
+            self.generation
+        }
     }
     #[inline]
     fn fetch_satp(&self) -> u64 {
@@ -240,40 +281,29 @@ impl Hart {
     pub fn slice(&mut self, b: &mut impl Bus, blocks: &mut Blocks) {
         let mut left = 1536usize;
         while left > 0 {
-            let (ops, hot) = match Blocks::get(&mut blocks.0, self, b) {
-                Ok(ops) => ops,
-                Err(Exit::BoardEvent) => return,
-                Err(Fault(c, v)) => {
-                    if self.csrs[0x320] & 1 == 0 {
-                        self.cycles = self.cycles.wrapping_add(1)
-                    }
-                    self.trap(c, v, false);
+            #[cfg(target_arch = "x86_64")]
+            let fallback = if let Some(out) = blocks.1.run(self, b, &mut blocks.0, left) {
+                self.pc = out.pc;
+                let inh = self.csrs[0x320];
+                if inh & 1 == 0 {
+                    self.cycles = self.cycles.wrapping_add(out.done as u64);
+                }
+                if inh & 4 == 0 {
+                    self.retired = self.retired.wrapping_add(out.done as u64);
+                }
+                left = left.saturating_sub(out.done);
+                if left == 0 {
                     return;
                 }
-            };
-            let mut fallback = false;
-            #[cfg(target_arch = "x86_64")]
-            if hot && !matches!(ops[0].op, 0x73 | 0x0f | 0) {
-                let native = &mut blocks.1;
-                if let Some(out) = native.run(self, b, ops, left) {
-                    self.pc = out.pc;
-                    let inh = self.csrs[0x320];
-                    if inh & 1 == 0 {
-                        self.cycles = self.cycles.wrapping_add(out.done as u64)
-                    }
-                    if inh & 4 == 0 {
-                        self.retired = self.retired.wrapping_add(out.done as u64)
-                    }
-                    left = left.saturating_sub(out.done);
-                    if left == 0 {
-                        return;
-                    }
-                    if !out.fallback {
-                        continue;
-                    }
-                    fallback = true;
+                if !out.fallback {
+                    continue;
                 }
-            }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let fallback = false;
             let single;
             let ops = if fallback {
                 single = match self.decode_at(b, self.pc) {
@@ -286,7 +316,17 @@ impl Hart {
                 };
                 &single[..]
             } else {
-                ops
+                match Blocks::get(&mut blocks.0, self, b) {
+                    Ok(ops) => ops,
+                    Err(Exit::BoardEvent) => return,
+                    Err(Fault(c, v)) => {
+                        if self.csrs[0x320] & 1 == 0 {
+                            self.cycles = self.cycles.wrapping_add(1);
+                        }
+                        self.trap(c, v, false);
+                        return;
+                    }
+                }
             };
             let n = ops.len().min(left);
             let mut done = 0;
@@ -295,6 +335,10 @@ impl Hart {
                 match self.step(b, op) {
                     Ok(pc) => {
                         self.pc = pc;
+                        #[cfg(target_arch = "x86_64")]
+                        if let Some(va) = self.pending_fence.take() {
+                            blocks.1.fence_address(va);
+                        }
                         done += 1;
                         #[cfg(target_arch = "x86_64")]
                         if let Some((kind, va, ptr)) = self.native_access.take() {

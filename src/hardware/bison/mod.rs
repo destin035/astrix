@@ -59,6 +59,7 @@ struct Board {
     sdhci: sdhci::DwMshc,
     ddr_ready: bool,
     uart: Uart,
+    drained_input: u64,
     plic: Plic,
     started: Instant,
     time_offset: u64,
@@ -77,6 +78,7 @@ impl Board {
             spi: BootSpi::default(),
             ddr_ready: false,
             uart: Uart::default(),
+            drained_input: 0,
             plic: Plic::default(),
             started: Instant::now(),
             time_offset: 0,
@@ -91,7 +93,12 @@ impl Board {
     fn sample(&mut self, serial: &Serial, h: &mut Hart) -> u64 {
         let cap = self.uart.capacity();
         let was = self.uart.rx.len();
-        let sequence = serial.exchange(&mut self.uart.tx, &mut self.uart.rx, cap);
+        let sequence = serial.exchange(
+            &mut self.uart.tx,
+            &mut self.uart.rx,
+            cap,
+            &mut self.drained_input,
+        );
         if was != self.uart.rx.len() {
             self.uart.rearm_rx();
         }
@@ -147,7 +154,12 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
         };
         // Publish already transmitted bytes without moving more host input into
         // the old UART. The external console endpoint survives reset.
-        serial.exchange(&mut board.uart.tx, &mut board.uart.rx, 0);
+        serial.exchange(
+            &mut board.uart.tx,
+            &mut board.uart.rx,
+            0,
+            &mut board.drained_input,
+        );
         let Board {
             mut mem,
             boot,
@@ -218,6 +230,14 @@ fn execute(board: &mut Board, serial: &Serial) -> Option<PowerRequest> {
 }
 
 impl Bus for Board {
+    #[cfg(target_arch = "x86_64")]
+    fn code_page(&self, physical: u64) -> Option<&[u8; 4096]> {
+        if !self.ddr_ready {
+            return None;
+        }
+        let off = physical.checked_sub(RAM)? as usize;
+        self.mem.get(off..off.checked_add(4096)?)?.try_into().ok()
+    }
     #[cfg(target_arch = "x86_64")]
     fn native_ram(&mut self) -> Option<(u64, u64, u64)> {
         self.ddr_ready

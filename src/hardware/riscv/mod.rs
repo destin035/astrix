@@ -28,6 +28,10 @@ pub(super) trait Bus {
     fn store(&mut self, pa: u64, width: u8, x: u64) -> Option<StoreEffect>;
     fn time(&self) -> u64;
     #[cfg(target_arch = "x86_64")]
+    fn code_page(&self, _physical: u64) -> Option<&[u8; 4096]> {
+        None
+    }
+    #[cfg(target_arch = "x86_64")]
     fn native_ram(&mut self) -> Option<(u64, u64, u64)> {
         None
     }

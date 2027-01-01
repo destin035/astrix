@@ -51,6 +51,10 @@ impl Hart {
             (s & !(8 | 128 | (3 << 11))) | ((s & 8) << 4) | ((mode as u64) << 11)
         };
         self.csrs[0x300] = status;
+        if !to_s && mode == 3 && s & (1 << 17) != 0 && (s ^ status) & (3 << 11) != 0 {
+            // M-to-M traps still change the load/store privilege under MPRV.
+            self.context_changed();
+        }
         self.csrs[base + 0x41] = self.pc;
         self.csrs[base + 0x42] = code | ((irq as u64) << 63);
         self.csrs[base + 0x43] = value;
@@ -123,6 +127,9 @@ impl Hart {
             let ad = 64 | if kind == 2 { 128 } else { 0 };
             if p & ad != ad {
                 b.store(addr, 8, p | ad).ok_or(af)?;
+            }
+            if level != 0 {
+                self.superpages[level - 1].insert(va >> (12 + 9 * level));
             }
             let pa = base | (va & mask);
             self.tlb[kind][vpn as usize & 255] = Translation {
@@ -302,7 +309,11 @@ impl Hart {
                 && self.mode >= 1
                 && (self.mode == 3 || s & (1 << 20) == 0) =>
             {
-                self.flush();
+                if i.a == 0 {
+                    self.flush();
+                } else {
+                    self.fence_address(self.x[i.a as usize]);
+                }
                 Ok(next)
             }
             _ => Err(bad),

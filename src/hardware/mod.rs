@@ -6,7 +6,7 @@ use std::{
     io,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -25,6 +25,7 @@ pub(crate) struct Serial {
     lines: Mutex<Lines>,
     changed: Condvar,
     stopped: AtomicBool,
+    published_input: AtomicU64,
 }
 impl Serial {
     pub fn send(&self, bytes: &[u8]) {
@@ -32,9 +33,22 @@ impl Serial {
         let n = (4096 - q.rx.len()).min(bytes.len());
         q.rx.extend(&bytes[..n]);
         q.input_seq = q.input_seq.wrapping_add(1);
+        self.published_input.store(q.input_seq, Ordering::Release);
         self.changed.notify_all();
     }
-    fn exchange(&self, tx: &mut Vec<u8>, rx: &mut VecDeque<u8>, capacity: usize) -> u64 {
+    fn exchange(
+        &self,
+        tx: &mut Vec<u8>,
+        rx: &mut VecDeque<u8>,
+        capacity: usize,
+        drained: &mut u64,
+    ) -> u64 {
+        // Most hart boundaries have no serial traffic. The producer publishes
+        // only after enqueueing under the same lock used by the sleep predicate.
+        let seq = self.published_input.load(Ordering::Acquire);
+        if tx.is_empty() && (*drained == seq || rx.len() >= capacity) {
+            return seq;
+        }
         let mut q = self.lines.lock().unwrap();
         if !tx.is_empty() {
             q.end += tx.len() as u64;
@@ -51,6 +65,9 @@ impl Serial {
         }
         let take = capacity.saturating_sub(rx.len()).min(q.rx.len());
         rx.extend(q.rx.drain(..take));
+        if q.rx.is_empty() {
+            *drained = q.input_seq;
+        }
         q.input_seq
     }
     pub fn read(&self, cursor: &mut u64) -> Vec<u8> {

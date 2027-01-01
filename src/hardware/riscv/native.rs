@@ -7,7 +7,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd},
     ptr::NonNull,
 };
-const SIZE: usize = 4 << 20;
+const SIZE: usize = 20 << 20;
 const TLB: usize = 1 << 16;
 const LOOK: usize = 1 << 13;
 #[repr(C)]
@@ -33,10 +33,12 @@ const MISS: Entry = Entry {
     tag: u64::MAX,
     code: 0,
 };
-#[repr(C)]
+// Keep the JIT hot state in predictable cache lines, especially LR/SC reservation fields.
+#[repr(C, align(64))]
 struct Context {
     x: *mut u64,
     ram_bias: u64,
+    guest_page: u64,
     ram_base: u64,
     ram_last: u64,
     read: *const Page,
@@ -51,9 +53,11 @@ struct Context {
     saved: u32,
     flags: u32,
     dirty: u32,
+    round: u32,
 }
 const X: i32 = std::mem::offset_of!(Context, x) as i32;
 const BIAS: i32 = std::mem::offset_of!(Context, ram_bias) as i32;
+const GUEST_PAGE: i32 = std::mem::offset_of!(Context, guest_page) as i32;
 const BASE: i32 = std::mem::offset_of!(Context, ram_base) as i32;
 const LAST: i32 = std::mem::offset_of!(Context, ram_last) as i32;
 const READ: i32 = std::mem::offset_of!(Context, read) as i32;
@@ -66,6 +70,7 @@ const RSZ: i32 = std::mem::offset_of!(Context, reservation_size) as i32;
 const FP: i32 = std::mem::offset_of!(Context, fp) as i32;
 const MXCSR: i32 = std::mem::offset_of!(Context, mxcsr) as i32;
 const SAVED: i32 = std::mem::offset_of!(Context, saved) as i32;
+const ROUND: i32 = std::mem::offset_of!(Context, round) as i32;
 const FLAGS: i32 = std::mem::offset_of!(Context, flags) as i32;
 const DIRTY: i32 = std::mem::offset_of!(Context, dirty) as i32;
 unsafe extern "C" {
@@ -161,6 +166,11 @@ const MAP: [(u8, u8); 9] = [
 fn lookup_index(pc: u64) -> usize {
     (((pc >> 1) ^ (pc >> 14)) as usize) & (LOOK - 1)
 }
+// A bounded presence filter for the dispatch table. Collisions only trigger
+// the exact tag scan; a real PC is always even, unlike either empty marker.
+fn exec_bucket(vpn: u64) -> usize {
+    ((vpn ^ (vpn >> 10) ^ (vpn >> 20)) as usize) & 1023
+}
 fn mapped(n: u8) -> Option<u8> {
     MAP.iter().find(|(g, _)| *g == n).map(|(_, r)| *r)
 }
@@ -242,6 +252,17 @@ impl E {
             self.q(v)
         }
     }
+    fn guest_pc(&mut self, r: u8, pc: u64, relative: bool) {
+        if !relative {
+            self.imm(r, pc);
+        } else if pc as i32 as i64 as u64 == pc {
+            self.load(r, CT, GUEST_PAGE);
+            self.alu_i(true, r, 0, pc as i32);
+        } else {
+            self.imm(r, pc);
+            self.mem(true, &[0x03], r, CT, GUEST_PAGE);
+        }
+    }
     fn alu_i(&mut self, w: bool, r: u8, k: u8, v: i32) {
         if v == 0 && matches!(k, 0 | 5 | 6) {
             return;
@@ -315,11 +336,11 @@ impl E {
     fn finish(&mut self, ops: i32) {
         self.alu_i(true, BUD, 5, ops)
     }
-    fn fail(&mut self, pc: u64, done: i32, reason: u32) -> usize {
+    fn fail(&mut self, pc: u64, done: i32, reason: u32, relative: bool) -> usize {
         self.finish(done);
         self.imm(A, reason as u64);
         self.save(CT, WHY, A);
-        self.imm(A, pc);
+        self.guest_pc(A, pc, relative);
         self.j(None)
     }
     fn push(&mut self, r: u8) {
@@ -339,6 +360,7 @@ struct Trampoline {
     enter: usize,
     exit: usize,
     dispatch: usize,
+    interpret: usize,
 }
 fn trampoline(code: &mut Code) -> Trampoline {
     let mut e = E::default();
@@ -352,12 +374,20 @@ fn trampoline(code: &mut Code) -> Trampoline {
     for (g, r) in MAP {
         e.load(r, G, g as i32 * 8)
     }
+    e.imm(D, 3);
+    e.mem(false, &[0x3b], D, CT, ROUND);
+    let integer_entry = e.j(Some(2));
     e.mem(false, &[0x0f, 0xae], 3, CT, SAVED); // stmxcsr
     e.mem(false, &[0x0f, 0xae], 2, CT, MXCSR); // ldmxcsr
+    e.here(integer_entry);
     e.v.extend([0xff, 0xe0]); // jmp rax
     let exit = e.v.len();
+    e.imm(D, 3);
+    e.mem(false, &[0x3b], D, CT, ROUND);
+    let integer_exit = e.j(Some(2));
     e.mem(false, &[0x0f, 0xae], 3, CT, FLAGS);
     e.mem(false, &[0x0f, 0xae], 2, CT, SAVED);
+    e.here(integer_exit);
     for (g, r) in MAP {
         e.save(G, g as i32 * 8, r)
     }
@@ -366,6 +396,11 @@ fn trampoline(code: &mut Code) -> Trampoline {
         e.pop(r)
     }
     e.b(0xc3);
+    let interpret = e.v.len();
+    e.imm(D, 1);
+    e.save(CT, WHY, D);
+    let leave = e.j(None);
+    e.patch(leave, exit);
     let dispatch = e.v.len();
     // rax is next guest PC. Dynamic targets use an exact-tag checked code table.
     e.mov(C, A);
@@ -380,6 +415,9 @@ fn trampoline(code: &mut Code) -> Trampoline {
     e.mem(true, &[0x3b], A, C, 0);
     let miss = e.j(Some(5));
     e.load(D, C, 8);
+    e.mov(C, A);
+    e.alu_i(true, C, 4, -4096);
+    e.save(CT, GUEST_PAGE, C);
     e.v.extend([0xff, 0xe2]);
     e.patch(miss, exit);
     let base = code.append(&e.v);
@@ -387,6 +425,7 @@ fn trampoline(code: &mut Code) -> Trampoline {
         enter: base,
         exit: base + exit,
         dispatch: base + dispatch,
+        interpret: base + interpret,
     }
 }
 #[derive(Clone, Copy)]
@@ -394,11 +433,33 @@ enum BlockState {
     Slow,
     Code(usize),
 }
-pub(super) struct Native {
+// A direct chain stays on one executable guest page. Its emitted code depends
+// on that physical backing, its guest PC and instruction semantics, not on satp.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct CodeKey {
+    pc: u64,
+    revision: u64,
+    features: u8,
+}
+struct InstructionPage {
+    image: Box<[u8; 4096]>,
+    checked_at: u64,
+    revision: u64,
+}
+struct Translations {
     code: Code,
     stub: Trampoline,
-    blocks: HashMap<u64, BlockState>,
-    pending: HashMap<u64, Vec<usize>>,
+    blocks: HashMap<CodeKey, BlockState>,
+    pending: HashMap<CodeKey, Vec<usize>>,
+    pages: HashMap<u64, InstructionPage>,
+    seen: Box<[u64]>,
+    serial: u64,
+}
+struct Native {
+    serial: u64,
+    code_epoch: u64,
+    touched_lookup: Vec<usize>,
+    executable_buckets: Box<[u16]>,
     lookup: Box<[Entry]>,
     read: Box<[Page]>,
     write: Box<[Page]>,
@@ -412,30 +473,27 @@ pub(super) struct Outcome {
     pub fallback: bool,
 }
 impl Native {
-    pub(super) fn new(translated: bool) -> Option<Self> {
-        let mut code = Code::new()?;
-        let stub = trampoline(&mut code);
-        Some(Self {
-            code,
-            stub,
-            blocks: HashMap::new(),
-            pending: HashMap::new(),
+    fn new(translated: bool) -> Self {
+        Self {
             lookup: vec![MISS; LOOK].into_boxed_slice(),
             read: pages(translated),
             write: pages(translated),
             epoch: u64::MAX,
+            serial: 0,
+            code_epoch: u64::MAX,
+            touched_lookup: Vec::new(),
+            executable_buckets: vec![0; 1024].into_boxed_slice(),
             touched_read: Vec::new(),
             touched_write: Vec::new(),
-        })
-    }
-    fn reset(&mut self, epoch: u64) {
-        self.code.len = 0;
-        self.stub = trampoline(&mut self.code);
-        for &pc in self.blocks.keys() {
-            self.lookup[lookup_index(pc)] = MISS;
         }
-        self.blocks.clear();
-        self.pending.clear();
+    }
+    fn reset_lookup(&mut self) {
+        self.executable_buckets.fill(0);
+        for i in self.touched_lookup.drain(..) {
+            self.lookup[i] = MISS;
+        }
+    }
+    fn reset_data(&mut self, epoch: u64) {
         for i in self.touched_read.drain(..) {
             self.read[i] = EMPTY;
         }
@@ -443,6 +501,29 @@ impl Native {
             self.write[i] = EMPTY;
         }
         self.epoch = epoch;
+    }
+    fn fence_address(&mut self, va: u64) {
+        let vpn = va >> 12;
+        let tag = vpn + 1;
+        let i = tag as usize & (TLB - 1);
+        for cache in [&mut self.read, &mut self.write] {
+            if let Some(e) = cache.get_mut(i)
+                && e.tag == tag
+            {
+                // Distinguish invalidated from untouched slots for sparse reset.
+                e.tag = u64::MAX;
+            }
+        }
+        let used = &mut self.executable_buckets[exec_bucket(vpn)];
+        if *used != 0 {
+            for off in (0..4096).step_by(2) {
+                let e = &mut self.lookup[lookup_index((vpn << 12) | off)];
+                if e.tag & 1 == 0 && e.tag >> 12 == vpn {
+                    e.tag = u64::MAX - 2;
+                    *used -= 1;
+                }
+            }
+        }
     }
     pub(super) fn remember(&mut self, epoch: u64, kind: usize, va: u64, ptr: u64) {
         if self.epoch != epoch || kind == 0 {
@@ -463,31 +544,138 @@ impl Native {
             bias: ptr.wrapping_sub(va),
         };
     }
-    pub(super) fn run(
+    fn run(
         &mut self,
+        translations: &mut Translations,
         h: &mut Hart,
         b: &mut impl Bus,
-        ops: &[Ins],
+        decoded: &mut [super::cpu::Block],
         budget: usize,
     ) -> Option<Outcome> {
-        if self.epoch != h.generation || self.code.len > SIZE - 65536 {
-            self.reset(h.generation)
-        }
         let pc = h.pc;
-        let block = match self.blocks.get(&pc) {
-            Some(&BlockState::Code(x)) => x,
-            Some(&BlockState::Slow) => return None,
-            None => self.compile(h, ops)?,
+        if pc & 1 != 0 || pc & 4095 == 4094 {
+            return None;
+        }
+        if translations.code.len > SIZE - 65536
+            || translations.pages.len() > 3072
+            || translations.blocks.len() >= 131072
+        {
+            translations.clear();
+        }
+        let mapped_fetch = h.mode != 3 && h.csrs[0x180] >> 60 != 0;
+        let code_epoch = if mapped_fetch {
+            h.mapping_fence
+        } else {
+            h.instruction_fence
         };
-        self.lookup[lookup_index(pc)] = Entry {
-            tag: pc,
-            code: self.code.addr(block),
+        if self.code_epoch != code_epoch || self.serial != translations.serial {
+            self.reset_lookup();
+            self.code_epoch = code_epoch;
+            self.serial = translations.serial;
+        }
+        if self.epoch != h.mapping_fence {
+            self.reset_data(h.mapping_fence);
+            // Refill a freshly invalidated data TLB by executing one block
+            // through the ordinary checked interpreter rather than entering
+            // native code to fault back out on its first load.
+            if h.data_translation() {
+                return None;
+            }
+        }
+        let index = lookup_index(pc);
+        let entry = self.lookup[index];
+        let entrypoint = if entry.tag == pc {
+            entry.code
+        } else {
+            let physical = h.translate(b, pc, 0).ok()?;
+            let ppn = physical >> 12;
+            let revision = if let Some(bytes) = b.code_page(physical & !4095) {
+                let page = translations
+                    .pages
+                    .entry(ppn)
+                    .or_insert_with(|| InstructionPage {
+                        image: Box::new(*bytes),
+                        checked_at: h.instruction_fence,
+                        revision: 0,
+                    });
+                if page.checked_at != h.instruction_fence {
+                    if &*page.image != bytes {
+                        page.image.copy_from_slice(bytes);
+                        page.revision = page.revision.wrapping_add(1);
+                    }
+                    page.checked_at = h.instruction_fence;
+                }
+                page.revision
+            } else {
+                // Non-DDR code uses the board's ordinary checked fetch path.
+                h.instruction_fence
+            };
+            // Relocatable code from a shared physical text page is independent
+            // of where each process maps it. Materialize the true VA on exits,
+            // traps, AUIPC and link-register writes.
+            let relative = pc != physical;
+            let key = CodeKey {
+                pc: physical,
+                revision,
+                features: h.data_translation() as u8 | ((relative as u8) << 1),
+            };
+            let block = match translations.blocks.get(&key) {
+                Some(&BlockState::Code(at)) => Some(at),
+                Some(&BlockState::Slow) => None,
+                None => {
+                    // Cold one-shot paths need not fill the executable cache. A
+                    // collision only admits code sooner; it can never select code.
+                    let hash = (key.pc ^ (key.pc >> 19) ^ physical.rotate_left(23))
+                        .wrapping_mul(0x9e3779b97f4a7c15);
+                    let bit = 1u64 << (hash >> 58);
+                    let seen = &mut translations.seen[((hash >> 38) as usize) & 8191];
+                    if *seen & bit == 0 {
+                        *seen |= bit;
+                        return None;
+                    }
+                    let ops = super::cpu::Blocks::get(decoded, h, b).ok()?;
+                    if let Some(page) = translations.pages.get(&ppn) {
+                        // No newly emitted instructions may be attributed to a
+                        // snapshot they differ from (a guest store before FENCE.I).
+                        let mut off = (pc & 4095) as usize;
+                        if !ops.iter().all(|op| {
+                            let n = op.len as usize;
+                            let matches =
+                                page.image.get(off..off + n) == Some(&op.raw.to_le_bytes()[..n]);
+                            off += n;
+                            matches
+                        }) {
+                            return None;
+                        }
+                    }
+                    translations.compile(key, h, ops)
+                }
+            };
+            let addr = translations
+                .code
+                .addr(block.unwrap_or(translations.stub.interpret));
+            if entry.tag & 1 == 0 {
+                self.executable_buckets[exec_bucket(entry.tag >> 12)] -= 1;
+            }
+            self.executable_buckets[exec_bucket(pc >> 12)] += 1;
+            if entry.tag == MISS.tag {
+                self.touched_lookup.push(index);
+            }
+            self.lookup[index] = Entry {
+                tag: pc,
+                code: addr,
+            };
+            addr
         };
+        if entrypoint == translations.code.addr(translations.stub.interpret) {
+            return None;
+        }
         let (ptr, base, len) = b.native_ram()?;
 
         let mut cx = Context {
             x: h.x.as_mut_ptr(),
             ram_base: base,
+            guest_page: pc & !4095,
             ram_bias: ptr.wrapping_sub(base),
             ram_last: len,
             read: self.read.as_ptr(),
@@ -502,12 +690,17 @@ impl Native {
             saved: 0,
             flags: 0,
             dirty: 0,
+            round: if h.csrs[0x300] & (3 << 13) == 0 {
+                255
+            } else {
+                (h.csrs[3] >> 5) as u32
+            },
         };
         // The module emits only our own fixed instruction encodings into an RX
         // mapping, with guest addresses checked before generating host RAM accesses.
         let func: unsafe extern "C" fn(*mut Context, u64) -> u64 =
-            unsafe { std::mem::transmute(self.code.addr(self.stub.enter)) };
-        let pc = unsafe { func(&mut cx, self.code.addr(block)) };
+            unsafe { std::mem::transmute(translations.code.addr(translations.stub.enter)) };
+        let pc = unsafe { func(&mut cx, entrypoint) };
         if cx.dirty != 0 {
             h.csrs[0x300] |= 3 << 13;
         }
@@ -528,14 +721,41 @@ impl Native {
             fallback: cx.reason != 0,
         })
     }
-    fn compile(&mut self, h: &Hart, ops: &[Ins]) -> Option<usize> {
-        let start = h.pc;
+}
+impl Translations {
+    fn new() -> Option<Self> {
+        let mut code = Code::new()?;
+        let stub = trampoline(&mut code);
+        Some(Self {
+            code,
+            stub,
+            blocks: HashMap::new(),
+            pending: HashMap::new(),
+            pages: HashMap::new(),
+            seen: vec![0; 8192].into_boxed_slice(),
+            serial: 1,
+        })
+    }
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.pending.clear();
+        self.code.len = 0;
+        self.stub = trampoline(&mut self.code);
+        self.pages.clear();
+        self.seen.fill(0);
+        self.serial = self.serial.wrapping_add(1);
+    }
+    fn compile(&mut self, key: CodeKey, h: &Hart, ops: &[Ins]) -> Option<usize> {
+        let start = if key.features & 2 != 0 {
+            key.pc & 4095
+        } else {
+            key.pc
+        };
         let mut c = Compiler::new(
             start,
             h.data_translation(),
             h.isa.has(super::Isa::C),
-            h.csrs[0x300] & (3 << 13) != 0,
-            (h.csrs[3] >> 5) as u8,
+            key.features & 2 != 0,
         );
         for (index, &i) in ops.iter().enumerate() {
             // A straight-line read/modify/write may reuse a checked write
@@ -558,17 +778,14 @@ impl Native {
             }
         }
         if c.done == 0 {
-            self.blocks.insert(start, BlockState::Slow);
+            self.pending.remove(&key);
+            self.blocks.insert(key, BlockState::Slow);
             return None;
         }
         c.end();
         let at = self.code.append(&c.e.v);
-        self.blocks.insert(start, BlockState::Code(at));
-        self.lookup[lookup_index(start)] = Entry {
-            tag: start,
-            code: self.code.addr(at),
-        };
-        if let Some(p) = self.pending.remove(&start) {
+        self.blocks.insert(key, BlockState::Code(at));
+        if let Some(p) = self.pending.remove(&key) {
             for pos in p {
                 self.code.patch(pos, at)
             }
@@ -581,10 +798,14 @@ impl Native {
         }
         for (target, loc) in c.links {
             let loc = at + loc;
-            if let Some(BlockState::Code(dest)) = self.blocks.get(&target) {
-                self.code.patch(loc, *dest)
-            } else {
-                self.pending.entry(target).or_default().push(loc)
+            let target = CodeKey {
+                pc: (key.pc & !4095) | (target & 4095),
+                ..key
+            };
+            match self.blocks.get(&target) {
+                Some(BlockState::Code(dest)) => self.code.patch(loc, *dest),
+                Some(BlockState::Slow) => {}
+                None => self.pending.entry(target).or_default().push(loc),
             }
         }
         Some(at)
@@ -593,12 +814,12 @@ impl Native {
 struct Compiler {
     e: E,
     pc: u64,
+    start_page: u64,
+    relative: bool,
     done: i32,
     terminated: bool,
     translated: bool,
     compressed: bool,
-    fs: bool,
-    frm: u8,
     fma: bool,
     fp_written: bool,
     exits: Vec<usize>,
@@ -609,16 +830,16 @@ struct Compiler {
     reuse_load: bool,
 }
 impl Compiler {
-    fn new(pc: u64, translated: bool, compressed: bool, fs: bool, frm: u8) -> Self {
+    fn new(pc: u64, translated: bool, compressed: bool, relative: bool) -> Self {
         Self {
             e: E::default(),
             pc,
+            start_page: pc >> 12,
+            relative,
             done: 0,
             terminated: false,
             translated,
             compressed,
-            fs,
-            frm,
             fma: std::is_x86_feature_detected!("fma"),
             fp_written: false,
             exits: vec![],
@@ -638,11 +859,16 @@ impl Compiler {
         self.terminated = true;
     }
     fn tail(&mut self, target: u64) {
+        if target >> 12 != self.start_page || target & 4095 == 4094 {
+            self.e.guest_pc(A, target, self.relative);
+            self.dynamic();
+            return;
+        }
         self.e.finish(self.done);
         let link = self.e.j(Some(15));
         self.links.push((target, link));
         self.e.here(link);
-        self.e.imm(A, target);
+        self.e.guest_pc(A, target, self.relative);
         self.exits.push(self.e.j(None));
     }
     fn dynamic(&mut self) {
@@ -654,9 +880,19 @@ impl Compiler {
         if !self.terminated {
             self.tail(self.pc)
         }
+        let mut previous = None;
         for (at, pc, done) in std::mem::take(&mut self.faults) {
-            self.e.here(at);
-            self.exits.push(self.e.fail(pc, done, 1));
+            if let Some((old_pc, old_done, stub)) = previous
+                && old_pc == pc
+                && old_done == done
+            {
+                self.e.patch(at, stub);
+            } else {
+                let stub = self.e.v.len();
+                self.e.here(at);
+                self.exits.push(self.e.fail(pc, done, 1, self.relative));
+                previous = Some((pc, done, stub));
+            }
         }
     }
     fn arith(&mut self, i: Ins) -> bool {
@@ -1055,7 +1291,7 @@ impl Compiler {
         }
     }
     fn floating(&mut self, i: Ins) -> bool {
-        if !self.fs || self.frm > 3 || i.f != 7 && i.f != self.frm {
+        if i.f != 7 && i.f > 3 {
             return false;
         }
         let w = i.word;
@@ -1068,6 +1304,12 @@ impl Compiler {
         if fma && !self.fma || !fma && !matches!(fun, 0..=3) {
             return false;
         }
+        // The rounding mode also encodes FS=Off. Integer code and direct
+        // chains do not need separate copies for every floating-point setting.
+        self.e.mem(false, &[0x8b], A, CT, ROUND);
+        self.e
+            .alu_i(false, A, 7, if i.f == 7 { 3 } else { i.f as i32 });
+        self.check(if i.f == 7 { 7 } else { 5 });
         self.e.load(D, CT, FP);
         self.fp_operand(i.a, 0, double);
         self.fp_operand(i.b, 1, double);
@@ -1124,10 +1366,17 @@ impl Compiler {
         }
         let e = &mut self.e;
         match i.op {
+            // This bus serializes all guest memory and MMIO; an ordinary
+            // FENCE requires no host action. FENCE.I remains a hart operation.
+            0x0f if i.f == 0 => {}
             0x37 | 0x17 => {
                 let r = mapped(i.rd).unwrap_or(A);
                 if i.rd != 0 {
-                    e.imm(r, if i.op == 0x37 { i.imm } else { target });
+                    if i.op == 0x37 {
+                        e.imm(r, i.imm);
+                    } else {
+                        e.guest_pc(r, target, self.relative);
+                    }
                     e.put(i.rd, r)
                 }
             }
@@ -1191,7 +1440,7 @@ impl Compiler {
                     return false;
                 }
                 if i.rd != 0 {
-                    e.imm(A, next);
+                    e.guest_pc(A, next, self.relative);
                     e.put(i.rd, A)
                 }
                 self.done += 1;
@@ -1205,7 +1454,7 @@ impl Compiler {
                 e.alu_i(true, A, 0, i.imm as i32);
                 e.alu_i(true, A, 4, -2);
                 if i.rd != 0 {
-                    e.imm(C, next);
+                    e.guest_pc(C, next, self.relative);
                     e.put(i.rd, C)
                 }
                 self.done += 1;
@@ -1229,7 +1478,6 @@ struct Key {
     satp: u64,
     status: u64,
     mode: u8,
-    frm: u8,
 }
 impl Key {
     fn of(h: &Hart) -> Self {
@@ -1248,10 +1496,8 @@ impl Key {
                     s & (3 << 18)
                 } else {
                     0
-                }
-                | u64::from(s & (3 << 13) != 0),
+                },
             mode: h.mode,
-            frm: (h.csrs[3] >> 5) as u8,
         }
     }
 }
@@ -1263,36 +1509,40 @@ struct CachedContext {
 }
 pub(super) struct Pool {
     contexts: Vec<CachedContext>,
+    active: usize,
+    active_epoch: u64,
     clock: u64,
-    disabled: bool,
+    translations: Option<Translations>,
 }
 impl Pool {
     pub fn new() -> Self {
         Self {
             contexts: Vec::new(),
+            active: 0,
+            active_epoch: u64::MAX,
             clock: 0,
-            disabled: false,
+            translations: Translations::new(),
         }
     }
     pub fn run(
         &mut self,
         h: &mut Hart,
         b: &mut impl Bus,
-        ops: &[Ins],
+        decoded: &mut [super::cpu::Block],
         budget: usize,
     ) -> Option<Outcome> {
-        if self.disabled {
-            return None;
+        let translations = self.translations.as_mut()?;
+        if self.active_epoch == h.epoch {
+            return self.contexts[self.active]
+                .engine
+                .run(translations, h, b, decoded, budget);
         }
         let key = Key::of(h);
         self.clock = self.clock.wrapping_add(1);
         let i = if let Some(i) = self.contexts.iter().position(|x| x.key == key) {
             i
         } else if self.contexts.len() < 4 {
-            let Some(engine) = Native::new(h.data_translation()) else {
-                self.disabled = true;
-                return None;
-            };
+            let engine = Native::new(h.data_translation());
             self.contexts.push(CachedContext {
                 key,
                 use_count: self.clock,
@@ -1309,7 +1559,8 @@ impl Pool {
                 .0;
             let x = &mut self.contexts[i];
             x.key = key;
-            x.engine.reset(h.generation);
+            x.engine.reset_lookup();
+            x.engine.reset_data(h.mapping_fence);
             if h.data_translation() && x.engine.read.is_empty() {
                 x.engine.read = pages(true);
                 x.engine.write = pages(true);
@@ -1318,12 +1569,25 @@ impl Pool {
         };
         let x = &mut self.contexts[i];
         x.use_count = self.clock;
-        x.engine.run(h, b, ops, budget)
+        self.active = i;
+        self.active_epoch = h.epoch;
+        x.engine.run(translations, h, b, decoded, budget)
+    }
+    pub fn fence_address(&mut self, va: u64) {
+        for x in &mut self.contexts {
+            x.engine.fence_address(va);
+        }
     }
     pub fn remember(&mut self, h: &Hart, kind: usize, va: u64, ptr: u64) {
+        if self.active_epoch == h.epoch {
+            self.contexts[self.active]
+                .engine
+                .remember(h.mapping_fence, kind, va, ptr);
+            return;
+        }
         let key = Key::of(h);
         if let Some(x) = self.contexts.iter_mut().find(|x| x.key == key) {
-            x.engine.remember(h.generation, kind, va, ptr)
+            x.engine.remember(h.mapping_fence, kind, va, ptr)
         }
     }
 }
