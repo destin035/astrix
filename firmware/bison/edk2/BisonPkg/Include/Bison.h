@@ -1,7 +1,7 @@
 #define HOST_DDR        0x80000000
 #define HOST_DDR_SIZE   0x20000000
 #define HOST_UEFI       0x80800000
-#define HOST_UEFI_SIZE  0x00400000
+#define HOST_UEFI_SIZE  0x00480000
 #define UART_BASE       0x10000000
 #define EMMC_BASE       0x10020000
 #define SSI_BASE        0x10001000

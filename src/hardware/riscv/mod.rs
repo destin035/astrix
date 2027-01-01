@@ -27,6 +27,14 @@ pub(super) trait Bus {
     fn load(&mut self, pa: u64, width: u8) -> Option<u64>;
     fn store(&mut self, pa: u64, width: u8, x: u64) -> Option<StoreEffect>;
     fn time(&self) -> u64;
+    fn imsic(
+        &mut self,
+        supervisor: bool,
+        top: bool,
+        select: u64,
+        value: Option<u64>,
+    ) -> Option<u64>;
+    fn external_interrupts(&self) -> u64;
     #[cfg(target_arch = "x86_64")]
     fn code_page(&self, _physical: u64) -> Option<&[u8; 4096]> {
         None

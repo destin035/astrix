@@ -141,7 +141,7 @@ impl Hart {
         }
         Err(pf)
     }
-    fn read_csr(&self, b: &impl Bus, n: usize) -> Option<u64> {
+    fn read_csr(&self, b: &mut impl Bus, n: usize) -> Option<u64> {
         if self.mode < (n >> 8 & 3) as u8
             || n == 0x180 && self.mode == 1 && self.csrs[0x300] & (1 << 20) != 0
         {
@@ -155,6 +155,21 @@ impl Hart {
                 2 => self.csrs[3] >> 5,
                 _ => self.csrs[3],
             },
+            0x150 | 0x350 => self.csrs[n],
+            0x151 | 0x351 => b.imsic(n == 0x151, false, self.csrs[n - 1], None)?,
+            0x15c | 0x35c => b.imsic(n == 0x15c, true, 0, None)?,
+            0x308 => 0, // No major interrupt filtering. MVIP aliases MIP's software latches.
+            0x309 => self.csrs[0x344] & 0x222,
+            0xfb0 | 0xdb0 => {
+                let delegated = self.csrs[0x303];
+                let enabled = self.pending()
+                    & self.csrs[0x304]
+                    & if n == 0xdb0 { delegated } else { !delegated };
+                [11u64, 3, 7, 9, 1, 5]
+                    .into_iter()
+                    .find(|c| enabled & (1 << c) != 0)
+                    .map_or(0, |c| c << 16 | 1)
+            }
             0x100 => (s & (SUPMASK | (3 << 32))) | sd,
             0x300 => s | sd,
             0x301 => self.isa.misa(),
@@ -219,7 +234,7 @@ impl Hart {
                 let m = self.csrs[0x303];
                 self.csrs[0x304] = (self.csrs[0x304] & !m) | (v & m)
             }
-            0x344 => self.csrs[n] = v & 0x222,
+            0x309 | 0x344 => self.csrs[0x344] = v & 0x222,
             0x144 => {
                 let m = self.csrs[0x303] & 2;
                 self.csrs[0x344] = (self.csrs[0x344] & !m) | (v & m)
@@ -269,8 +284,25 @@ impl Hart {
                         writable & !val
                     };
                 }
-                self.write_csr(n, v);
-                if matches!(n, 0x100 | 0x104 | 0x144 | 0x300 | 0x303 | 0x304 | 0x344) {
+                match n {
+                    0x150 | 0x350 => self.csrs[n] = v & 0x1ff,
+                    0x151 | 0x351 | 0x15c | 0x35c => {
+                        b.imsic(
+                            n < 0x300,
+                            n & 0xff == 0x5c,
+                            self.csrs[if n < 0x300 { 0x150 } else { 0x350 }],
+                            Some(v),
+                        )
+                        .ok_or(bad)?;
+                        self.devices = (self.devices & !0xa00) | b.external_interrupts();
+                        self.interrupt_check = true;
+                    }
+                    _ => self.write_csr(n, v),
+                }
+                if matches!(
+                    n,
+                    0x100 | 0x104 | 0x144 | 0x300 | 0x303 | 0x304 | 0x309 | 0x344
+                ) {
                     self.interrupt_check = true;
                 }
             }

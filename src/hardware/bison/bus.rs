@@ -117,59 +117,6 @@ impl Uart {
         }
     }
 }
-impl Plic {
-    fn best(&self, c: usize, threshold: u32) -> u32 {
-        let bits = self.enabled[c] & self.pending & !self.claimed;
-        let mut best = 0;
-        for i in 1..=2 {
-            if bits & (1 << i) != 0
-                && self.priority[i] > threshold
-                && self.priority[i] > self.priority[best]
-            {
-                best = i;
-            }
-        }
-        best as u32
-    }
-    pub(super) fn irq(&self, c: usize) -> bool {
-        self.best(c, self.threshold[c]) != 0
-    }
-    fn read(&mut self, o: u64) -> u32 {
-        match o {
-            4 | 8 => self.priority[(o / 4) as usize],
-            0x1000 => self.pending,
-            0x2000 => self.enabled[0],
-            0x2080 => self.enabled[1],
-            0x200000 => self.threshold[0],
-            0x201000 => self.threshold[1],
-            0x200004 | 0x201004 => {
-                let id = self.best(((o - 0x200004) >> 12) as usize, 0);
-                if id != 0 {
-                    self.pending &= !(1 << id);
-                    self.claimed |= 1 << id;
-                }
-                id
-            }
-            _ => 0,
-        }
-    }
-    fn write(&mut self, o: u64, v: u32) {
-        match o {
-            4 | 8 => self.priority[(o / 4) as usize] = v & 7,
-            0x2000 => self.enabled[0] = v & 6,
-            0x2080 => self.enabled[1] = v & 6,
-            0x200000 => self.threshold[0] = v & 7,
-            0x201000 => self.threshold[1] = v & 7,
-            0x200004 | 0x201004 => {
-                let c = ((o - 0x200004) >> 12) as usize;
-                if (1..=2).contains(&v) && self.enabled[c] & (1 << v) != 0 {
-                    self.claimed &= !(1 << v);
-                }
-            }
-            _ => (),
-        }
-    }
-}
 #[inline]
 pub(super) fn peek(bytes: &[u8], i: usize, n: u8) -> Option<u64> {
     Some(match n {
@@ -217,7 +164,10 @@ impl Board {
         Some(match a {
             SYSCON_COMMAND if n == 4 => 0, // write strobes, no persistent register bits
             0x10000000..=0x10000007 if n == 1 => u64::from(self.uart.read(a - 0x10000000)),
-            0xc000000..=0xfffffff if n == 4 => u64::from(self.plic.read(a - 0xc000000)),
+            0x0c000000..=0x0c003fff | 0x0d000000..=0x0d003fff if n == 4 => {
+                self.aia.read(((a >> 24) & 1) as usize, a & 0x3fff) as u64
+            }
+            0x24000000..=0x24000fff | 0x28000000..=0x28000fff if n == 4 => 0,
             0x2000000 if n == 4 => u64::from(self.msip),
             0x2004000 | 0x2004004 | 0x200bff8 | 0x200bffc if n == 4 || (n == 8 && a & 7 == 0) => {
                 let v = if a & 0xffff < 0xbff8 {
@@ -231,6 +181,7 @@ impl Board {
                     (v >> ((a & 4) * 8)) & 0xffff_ffff
                 }
             }
+            a if pcie::Pcie::mapped(a) => self.pcie.read(a, n),
             _ => return None,
         })
     }
@@ -278,7 +229,13 @@ impl Board {
                 return Some(StoreEffect::EndSlice);
             }
             0x10000000..=0x10000007 if n == 1 => self.uart.write(a - 0x10000000, v as u8),
-            0xc000000..=0xfffffff if n == 4 => self.plic.write(a - 0xc000000, v as u32),
+            0x0c000000..=0x0c003fff | 0x0d000000..=0x0d003fff if n == 4 => {
+                self.aia
+                    .write(((a >> 24) & 1) as usize, a & 0x3fff, v as u32)
+            }
+            0x24000000..=0x24000fff | 0x28000000..=0x28000fff if n == 4 => {
+                self.aia.msi(a, v as u32);
+            }
             0x2000000 if n == 4 => self.msip = v & 1 != 0,
             0x2004000 | 0x2004004 | 0x200bff8 | 0x200bffc if n == 4 || (n == 8 && a & 7 == 0) => {
                 let timer = a & 0xffff >= 0xbff8;
@@ -295,6 +252,7 @@ impl Board {
                     self.mtimecmp = v
                 }
             }
+            a if pcie::Pcie::mapped(a) => self.pcie.write(a, n, v),
             _ => return None,
         }
         Some(StoreEffect::Complete)

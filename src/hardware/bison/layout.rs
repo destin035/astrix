@@ -20,4 +20,4 @@ pub const ED_UEFI: usize = 3;
 pub const HEADER: usize = 8 + KINDS * 16;
 pub const START: [usize; KINDS] = [SRAM, DDR, DTB, UEFI];
 // Leave room around OpenSBI for BSS, scratch, heap and FDT fixups.
-pub const LIMIT: [usize; KINDS] = [SRAM_SIZE - STACK_SIZE, 0x200000, 0x100000, 0x400000];
+pub const LIMIT: [usize; KINDS] = [SRAM_SIZE - STACK_SIZE, 0x200000, 0x100000, 0x480000];

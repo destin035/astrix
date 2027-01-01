@@ -1,7 +1,11 @@
+mod aia;
 mod boot;
 mod bus;
+mod dma;
 mod emmc;
 mod layout;
+mod nvme;
+mod pcie;
 mod ram;
 mod sdhci;
 pub(crate) use boot::BootImage;
@@ -36,14 +40,6 @@ struct Uart {
     timeout_at: Option<Instant>,
     modem_delta: u8,
 }
-#[derive(Default)]
-struct Plic {
-    priority: [u32; 3],
-    enabled: [u32; 2],
-    threshold: [u32; 2],
-    pending: u32,
-    claimed: u32,
-}
 const SYSCON_COMMAND: u64 = 0x10003000;
 enum PowerRequest {
     Reboot,
@@ -60,14 +56,15 @@ struct Board {
     ddr_ready: bool,
     uart: Uart,
     drained_input: u64,
-    plic: Plic,
+    aia: aia::Aia,
+    pcie: pcie::Pcie,
     started: Instant,
     time_offset: u64,
     mtimecmp: u64,
     msip: bool,
 }
 impl Board {
-    fn new(mem: Ram, boot: Arc<BootImage>, mmc: emmc::Emmc) -> Self {
+    fn new(mem: Ram, boot: Arc<BootImage>, mmc: emmc::Emmc, disk: nvme::Disk) -> Self {
         Self {
             power_request: None,
             mem,
@@ -79,7 +76,8 @@ impl Board {
             ddr_ready: false,
             uart: Uart::default(),
             drained_input: 0,
-            plic: Plic::default(),
+            aia: aia::Aia::default(),
+            pcie: pcie::Pcie::new(disk),
             started: Instant::now(),
             time_offset: 0,
             mtimecmp: u64::MAX,
@@ -114,12 +112,22 @@ impl Board {
                     .tick(&mut self.mmc, ddr, now, |a, n| h.external_store(a, n));
             }
         }
-        let levels = u32::from(self.uart.iir() & 1 == 0) << 1 | u32::from(self.sdhci.irq()) << 2;
-        self.plic.pending |= levels & !self.plic.claimed;
+        self.pcie.tick(&mut dma::Dma {
+            ram: if self.ddr_ready {
+                &mut self.mem[..]
+            } else {
+                &mut []
+            },
+            aia: &mut self.aia,
+            snoop: |a, n| h.external_store(a, n),
+        });
+        let levels = (u32::from(self.pcie.intx()) << 3)
+            | u32::from(self.uart.iir() & 1 == 0) << 1
+            | u32::from(self.sdhci.irq()) << 2;
+        self.aia.lines(levels);
         h.devices = (u64::from(self.msip) << 3)
             | (u64::from(self.time() >= self.mtimecmp) << 7)
-            | (u64::from(self.plic.irq(0)) << 11)
-            | (u64::from(self.plic.irq(1)) << 9);
+            | self.aia.pins();
         sequence
     }
 }
@@ -128,14 +136,15 @@ pub(super) fn start(
     serial: std::sync::Arc<Serial>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let mem = Ram::new()?;
+    let disk = nvme::Disk::new()?;
     std::thread::Builder::new()
         .name("bison-hart".into())
         .spawn(move || {
-            run(mem, image, &serial);
+            run(mem, image, &serial, disk);
             serial.close()
         })
 }
-fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
+fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial, disk: nvme::Disk) {
     // Timer interrupts use real time. Linux's default per-thread timer slack
     // coalesces short waits by tens of microseconds. Tighten only this hart's
     // timer slack without busy-spinning or changing the virtual clock.
@@ -147,7 +156,7 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
     }
 
     let mmc = emmc::Emmc::new(boot.emmc.clone());
-    let mut board = Board::new(mem, boot, mmc);
+    let mut board = Board::new(mem, boot, mmc, disk);
     loop {
         let Some(request) = execute(&mut board, serial) else {
             return;
@@ -164,13 +173,14 @@ fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial) {
             mut mem,
             boot,
             mut mmc,
+            pcie,
             ..
         } = board;
         mmc.reset();
         match request {
             PowerRequest::Reboot => {
                 mem.clear();
-                board = Board::new(mem, boot, mmc);
+                board = Board::new(mem, boot, mmc, pcie.nvme.disk);
             }
             PowerRequest::PowerOff => {
                 drop(mem);
@@ -230,6 +240,18 @@ fn execute(board: &mut Board, serial: &Serial) -> Option<PowerRequest> {
 }
 
 impl Bus for Board {
+    fn imsic(
+        &mut self,
+        supervisor: bool,
+        top: bool,
+        select: u64,
+        value: Option<u64>,
+    ) -> Option<u64> {
+        self.aia.csr(supervisor, top, select, value)
+    }
+    fn external_interrupts(&self) -> u64 {
+        self.aia.pins()
+    }
     #[cfg(target_arch = "x86_64")]
     fn code_page(&self, physical: u64) -> Option<&[u8; 4096]> {
         if !self.ddr_ready {
