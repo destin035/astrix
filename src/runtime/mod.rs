@@ -1,6 +1,6 @@
 mod endpoint;
 
-use crate::Command as Action;
+use crate::{Command as Action, firmware};
 use endpoint::Endpoint;
 use std::{
     env,
@@ -10,6 +10,7 @@ use std::{
         fd::{AsRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
     },
+    path::Path,
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -32,14 +33,21 @@ unsafe extern "C" {
     unsafe fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
-pub(super) fn start() -> io::Result<()> {
+pub(super) fn start(package: Option<&Path>) -> io::Result<()> {
     // stdout and stderr share a private readiness channel, not the caller's
     // terminal or pipes. A successful return means the listener is bound.
     let (ready, child_end) = UnixStream::pair()?;
-    ready.set_read_timeout(Some(Duration::from_secs(10)))?;
+    // Loading a real firmware package may take longer than the empty service startup.
+    if package.is_none() {
+        ready.set_read_timeout(Some(Duration::from_secs(10)))?;
+    }
     let mut command = Command::new(env::current_exe()?);
+    command.args(["start", "--foreground"]);
+    if let Some(path) = package {
+        // The child detaches into "/" rather than inheriting the caller's cwd.
+        command.arg("--firmware").arg(std::path::absolute(path)?);
+    }
     command
-        .args(["start", "--foreground"])
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(OwnedFd::from(child_end.try_clone()?))
@@ -136,7 +144,7 @@ extern "C" fn stop_listening(_: i32) {
     }
 }
 
-fn handle(stream: UnixStream, stop: &SyncSender<UnixStream>) {
+fn handle(stream: UnixStream, stop: &SyncSender<UnixStream>, _images: &firmware::Images) {
     if set_timeouts(&stream).is_err() {
         return;
     }
@@ -168,7 +176,8 @@ fn handle(stream: UnixStream, stop: &SyncSender<UnixStream>) {
     reply(stream, response);
 }
 
-pub(super) fn serve() -> io::Result<()> {
+pub(super) fn serve(package: Option<&Path>) -> io::Result<()> {
+    let images = Arc::new(package.map(firmware::load).transpose()?.unwrap_or_default());
     let endpoint = Endpoint::bind()?;
     let (stop_tx, stop_rx) = mpsc::sync_channel(1);
     let clients = Arc::new(());
@@ -198,12 +207,13 @@ pub(super) fn serve() -> io::Result<()> {
                 continue;
             }
             let stop_tx = stop_tx.clone();
+            let images = Arc::clone(&images);
             let permit = Arc::clone(&clients);
             // A stalled client never holds up accept, status or stop. Each
             // short-lived control connection permits just one bounded request.
             thread::Builder::new().spawn(move || {
                 let _permit = permit;
-                handle(stream, &stop_tx);
+                handle(stream, &stop_tx, &images);
             })?;
         }
         Ok(())
