@@ -1,5 +1,5 @@
 use super::{decode::Ins, *};
-const BLOCK_LEN: usize = 16;
+pub(super) const BLOCK_LEN: usize = 16;
 #[derive(Clone, Copy)]
 pub(super) struct Block {
     epoch: u64,
@@ -286,17 +286,42 @@ impl Hart {
                     self.retired = self.retired.wrapping_add(out.done as u64);
                 }
                 left = left.saturating_sub(out.done);
-                if out.resample {
-                    self.devices = b.interrupt_lines();
-                    self.service_interrupt();
+                use super::native::Resume;
+                match out.resume {
+                    Resume::Dispatch => continue,
+                    Resume::Interrupt => {
+                        self.devices = b.interrupt_lines();
+                        self.service_interrupt();
+                        continue;
+                    }
+                    Resume::Interpret => {
+                        if left == 0 {
+                            return;
+                        }
+                        true
+                    }
+                    Resume::Ecall | Resume::Sret => {
+                        if inh & 1 == 0 {
+                            self.cycles = self.cycles.wrapping_add(1);
+                        }
+                        if matches!(out.resume, Resume::Ecall) {
+                            self.trap(8 + self.mode as u64, 0, false);
+                            return;
+                        }
+                        let Some(pc) = self.sret() else {
+                            self.trap(2, 0x10200073, false);
+                            return;
+                        };
+                        self.pc = pc;
+                        if inh & 4 == 0 {
+                            self.retired = self.retired.wrapping_add(1);
+                        }
+                        left -= 1;
+                        self.devices = b.interrupt_lines();
+                        self.service_interrupt();
+                        continue;
+                    }
                 }
-                if left == 0 {
-                    return;
-                }
-                if !out.fallback {
-                    continue;
-                }
-                true
             } else {
                 false
             };
@@ -553,6 +578,9 @@ impl Hart {
         }
         #[cfg(target_arch = "x86_64")]
         self.remember(b, if lr { 1 } else { 2 }, va, p);
+        if op == 3 && i.word & (3 << 25) == 0 && self.reservation.is_none() {
+            return Ok(1);
+        }
         if !b.exclusive_hart()
             && let Some(v) = b.atomic_ram(p, n, op, value, self.reservation == Some((p, n)))
         {

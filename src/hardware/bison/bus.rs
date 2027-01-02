@@ -168,9 +168,9 @@ impl Board {
             0x2000000 if n == 4 => u64::from(self.msip),
             0x2004000 | 0x2004004 | 0x200bff8 | 0x200bffc if n == 4 || (n == 8 && a & 7 == 0) => {
                 let v = if a & 0xffff < 0xbff8 {
-                    self.mtimecmp
+                    self.timer.compare()
                 } else {
-                    self.time()
+                    self.timer.time()
                 };
                 if n == 8 {
                     v
@@ -232,18 +232,18 @@ impl Board {
             0x2000000 if n == 4 => self.msip = v & 1 != 0,
             0x2004000 | 0x2004004 | 0x200bff8 | 0x200bffc if n == 4 || (n == 8 && a & 7 == 0) => {
                 let timer = a & 0xffff >= 0xbff8;
-                let old = if timer { self.time() } else { self.mtimecmp };
+                let old = if timer {
+                    self.timer.time()
+                } else {
+                    self.timer.compare()
+                };
                 let shift = (a & 4) * 8;
                 let v = if n == 8 {
                     v
                 } else {
                     (old & !(0xffff_ffffu64 << shift)) | ((v & 0xffff_ffff) << shift)
                 };
-                if timer {
-                    self.time_offset = self.time_offset.wrapping_add(v.wrapping_sub(self.time()))
-                } else {
-                    self.mtimecmp = v
-                }
+                self.timer.program(timer, v);
             }
             a if pcie::Pcie::mapped(a) => {
                 self.shared = true;

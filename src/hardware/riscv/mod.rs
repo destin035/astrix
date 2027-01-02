@@ -47,6 +47,7 @@ pub(super) trait Bus {
     fn imsic(&mut self, supervisor: bool, top: bool, select: u64, value: CsrOp) -> Option<u64>;
     fn external_interrupts(&self) -> u64;
     fn interrupt_lines(&self) -> u64;
+    fn sample_interrupts(&self) -> u64;
     #[cfg(target_arch = "x86_64")]
     fn monitor(&self) -> Option<&crate::hardware::reservation::Monitor>;
     fn exclusive_hart(&self) -> bool;

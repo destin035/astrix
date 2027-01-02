@@ -11,6 +11,7 @@ type Ports = [Arc<Jack>; 2];
 mod pcie;
 mod ram;
 mod sdhci;
+mod timer;
 pub(crate) use boot::BootImage;
 use boot::BootSpi;
 use layout::{BOOT_SPI, DDR_CTRL, NOR_SIZE, ROM_SIZE, SRAM, SRAM_SIZE, XIP};
@@ -69,9 +70,7 @@ struct Board {
     drained_input: u64,
     aia: Arc<aia::Fabric>,
     pcie: pcie::Pcie,
-    started: Instant,
-    time_offset: u64,
-    mtimecmp: u64,
+    timer: timer::Timer,
     msip: bool,
 }
 impl Board {
@@ -83,7 +82,7 @@ impl Board {
         ports: Ports,
         events: Arc<Events>,
     ) -> Self {
-        let aia = aia::Fabric::new(events);
+        let aia = aia::Fabric::new(events.clone());
         let ready = Arc::new(AtomicBool::new(false));
         let slot = sdhci::Slot::new(card, mem.clone(), ready.clone(), aia.clone());
         let pcie = pcie::Pcie::new(disk, ports, mem.clone(), ready.clone(), aia.clone());
@@ -102,14 +101,9 @@ impl Board {
             ddr_ready: false,
             uart: Uart::default(),
             drained_input: 0,
-            started: Instant::now(),
-            time_offset: 0,
-            mtimecmp: u64::MAX,
+            timer: timer::Timer::new(events),
             msip: false,
         }
-    }
-    fn time(&self) -> u64 {
-        ((self.started.elapsed().as_nanos() / 100) as u64).wrapping_add(self.time_offset)
     }
     fn sample(&mut self, serial: &Serial, h: &mut Hart, now: Option<Instant>) {
         let cap = self.uart.capacity();
@@ -132,11 +126,8 @@ impl Board {
     }
     fn irq_lines_at(&self, now: Option<Instant>) -> u64 {
         (u64::from(self.msip) << 3)
-            | (u64::from(now.is_some_and(|now| {
-                ((now.duration_since(self.started).as_nanos() / 100) as u64)
-                    .wrapping_add(self.time_offset)
-                    >= self.mtimecmp
-            })) << 7)
+            | (u64::from(now.map_or_else(|| self.timer.pending(), |t| self.timer.pending_at(t)))
+                << 7)
             | self.aia.pins()
     }
 }
@@ -161,11 +152,10 @@ impl Machine {
         let until = Instant::now() + Duration::from_micros(700);
         let mut slices = 0u8;
         loop {
-            // Sample interrupts at every guest slice boundary as before; use
-            // the same host clock for both the timer and the scheduling budget.
-            // With no programmed guest timer, amortize host clock reads.
+            // Every slice still samples interrupt levels. Also reconcile the
+            // comparator on scheduler clock reads and before entering WFI.
             let boundary = slices & 7 == 0;
-            let now = (boundary || board.mtimecmp != u64::MAX).then(Instant::now);
+            let now = (boundary || cpu.wait).then(Instant::now);
             if boundary && now.is_some_and(|t| t >= until) {
                 return Next::Ready;
             }
@@ -178,24 +168,11 @@ impl Machine {
                 if cpu.pending() & cpu.csrs[0x304] != 0 {
                     cpu.wait = false
                 } else {
-                    let irq =
-                        (cpu.csrs[0x304] & 128 != 0 && board.mtimecmp != u64::MAX).then(|| {
-                            Instant::now()
-                                + Duration::from_nanos(
-                                    board
-                                        .mtimecmp
-                                        .saturating_sub(board.time())
-                                        .saturating_mul(100),
-                                )
-                        });
-                    let uart = board
+                    // The timer lane wakes the hart on a rising MTIP.
+                    return board
                         .uart
                         .timeout_at
-                        .filter(|_| !board.uart_line && board.uart.ier & 1 != 0);
-                    return irq
-                        .into_iter()
-                        .chain(uart)
-                        .min()
+                        .filter(|_| !board.uart_line && board.uart.ier & 1 != 0)
                         .map_or(Next::Idle, Next::At);
                 }
             }
@@ -287,7 +264,10 @@ impl Bus for Board {
         self.aia.pins()
     }
     fn interrupt_lines(&self) -> u64 {
-        self.irq_lines_at((self.mtimecmp != u64::MAX).then(Instant::now))
+        self.irq_lines_at(None)
+    }
+    fn sample_interrupts(&self) -> u64 {
+        self.irq_lines_at(Some(Instant::now()))
     }
     fn exclusive_hart(&self) -> bool {
         !self.shared
@@ -342,6 +322,6 @@ impl Bus for Board {
     }
     #[inline]
     fn time(&self) -> u64 {
-        Board::time(self)
+        self.timer.time()
     }
 }

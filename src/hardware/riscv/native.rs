@@ -1,7 +1,12 @@
 #![cfg(target_arch = "x86_64")]
 use super::{Bus, cpu::Hart, decode::Ins};
+mod integer;
 mod loops;
+mod memory;
+mod registers;
 use loops::LoopPlan;
+use memory::MemoryPlan;
+use registers::Region;
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -26,16 +31,9 @@ fn page_tag(va: u64) -> u64 {
     va & !4095
 }
 const EMPTY: Page = Page { tag: 0, bias: 0 };
-fn pages(translated: bool) -> Box<[Page]> {
-    let len = if translated { TLB } else { 0 };
-    // Page consists exclusively of integer fields. All-zero is the invalid
-    // sentinel; the allocator may leave untouched pages physically unbacked.
-    let mut slots = unsafe { Box::<[Page]>::new_zeroed_slice(len).assume_init() };
-    if let Some(z) = slots.first_mut() {
-        z.tag = u64::MAX;
-    }
-    slots
-}
+// Adjacent read and write entries keep independent permission checks but
+// share a cache line and a single register for the current SUM bank.
+type Slot = [Page; 2];
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Entry {
@@ -54,8 +52,7 @@ struct Context {
     guest_page: u64,
     ram_base: u64,
     ram_last: u64,
-    read: *const Page,
-    write: *const Page,
+    pages: *const Slot,
 
     lookup: *const Entry,
     remaining: i64,
@@ -70,38 +67,62 @@ struct Context {
     dirty: u32,
     round: u32,
     allowed_status: u32,
-    status_ptr: *mut u64,
-    irq_mask: [u64; 2],
-    soft_irq: u64,
+    csrs: *mut [u64; 4096],
     bus: *const std::ffi::c_void,
-    irq: unsafe extern "C" fn(*const Context) -> u64,
-    access_views: [[*const Page; 2]; 2],
-    supervisor_user_access: u32,
-    loop_bias: [u64; 2],
-    loop_left: u64,
-    loop_initial: u64,
+    update_status: unsafe extern "C" fn(*mut Context, u64, u64) -> u64,
+    fp_active: u32,
+    frm: u32,
+    supervisor: bool,
+    access_views: [*const Slot; 2],
+    can_sum: bool,
+    // Written by each loop guard before its first use in generated code.
+    loop_bias: std::mem::MaybeUninit<[u64; MAP.len()]>,
+    loop_left: std::mem::MaybeUninit<u64>,
 }
-unsafe extern "C" fn irq_line<B: Bus>(ctx: *const Context) -> u64 {
-    let ctx = unsafe { &*ctx };
+// The low bit of sstatus is reserved. Return it set when an interrupt
+// needs service, or return all ones before committing an unsupported write.
+unsafe extern "C" fn update_status<B: Bus>(ctx: *mut Context, op: u64, value: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if !ctx.supervisor || ctx.dirty != 0 {
+        return u64::MAX;
+    }
+    let csrs = unsafe { &mut *ctx.csrs };
+    let old = csrs[0x300];
+    let new = match op {
+        1 => (old & !super::system::SUPMASK) | (value & super::system::SUPMASK),
+        2 => old | (value & super::system::SUPMASK),
+        _ => old & !(value & super::system::SUPMASK),
+    };
+    let sum = usize::from(new & (1 << 18) != 0);
+    // MXR changes the translation context. SUM chooses a separate bank
+    // within it, which may still need allocating outside native execution.
+    if (old ^ new) & (1 << 19) != 0 || sum != 0 && !ctx.can_sum {
+        return u64::MAX;
+    }
+    ctx.pages = ctx.access_views[sum];
+    ctx.round = if new & (3 << 13) == 0 {
+        u32::MAX
+    } else {
+        ctx.frm
+    };
+    csrs[0x300] = new;
+    // Only supervisor writes reach this point. Evaluate the effective
+    // mask here, after the write, rather than twice on every JIT entry.
+    let mask = super::system::interrupt_mask(csrs, 1);
     let bus = unsafe { &*ctx.bus.cast::<B>() };
-    // SIE is the only interrupt-enable bit writable without leaving this translation. All other
-    // CSR and privilege state was snapshotted at entry; the device wires remain live.
-    let mask = ctx.irq_mask[(unsafe { *ctx.status_ptr } as usize >> 1) & 1];
-    u64::from(mask != 0 && mask & (ctx.soft_irq | bus.interrupt_lines()) != 0)
+    let irq = mask != 0 && mask & (csrs[0x344] | bus.interrupt_lines()) != 0;
+    super::system::sstatus(old) | u64::from(irq)
 }
 const LOOP_BIAS: i32 = std::mem::offset_of!(Context, loop_bias) as i32;
 const LOOP_LEFT: i32 = std::mem::offset_of!(Context, loop_left) as i32;
-const LOOP_INITIAL: i32 = std::mem::offset_of!(Context, loop_initial) as i32;
-const IRQ: i32 = std::mem::offset_of!(Context, irq) as i32;
+const UPDATE_STATUS: i32 = std::mem::offset_of!(Context, update_status) as i32;
+const FP_ACTIVE: i32 = std::mem::offset_of!(Context, fp_active) as i32;
 const X: i32 = std::mem::offset_of!(Context, x) as i32;
 const BIAS: i32 = std::mem::offset_of!(Context, ram_bias) as i32;
 const GUEST_PAGE: i32 = std::mem::offset_of!(Context, guest_page) as i32;
 const BASE: i32 = std::mem::offset_of!(Context, ram_base) as i32;
 const LAST: i32 = std::mem::offset_of!(Context, ram_last) as i32;
-const VIEWS: i32 = std::mem::offset_of!(Context, access_views) as i32;
-const CAN_SUM: i32 = std::mem::offset_of!(Context, supervisor_user_access) as i32;
-const READ: i32 = std::mem::offset_of!(Context, read) as i32;
-const WRITE: i32 = std::mem::offset_of!(Context, write) as i32;
+const PAGES: i32 = std::mem::offset_of!(Context, pages) as i32;
 const LOOKUP: i32 = std::mem::offset_of!(Context, lookup) as i32;
 const REM: i32 = std::mem::offset_of!(Context, remaining) as i32;
 const WHY: i32 = std::mem::offset_of!(Context, reason) as i32;
@@ -111,7 +132,7 @@ const FP: i32 = std::mem::offset_of!(Context, fp) as i32;
 const MXCSR: i32 = std::mem::offset_of!(Context, mxcsr) as i32;
 const SAVED: i32 = std::mem::offset_of!(Context, saved) as i32;
 const ALLOWED_STATUS: i32 = std::mem::offset_of!(Context, allowed_status) as i32;
-const STATUS_PTR: i32 = std::mem::offset_of!(Context, status_ptr) as i32;
+const CSRS: i32 = std::mem::offset_of!(Context, csrs) as i32;
 const ROUND: i32 = std::mem::offset_of!(Context, round) as i32;
 const FLAGS: i32 = std::mem::offset_of!(Context, flags) as i32;
 const DIRTY: i32 = std::mem::offset_of!(Context, dirty) as i32;
@@ -125,6 +146,7 @@ struct Code {
     w: NonNull<u8>,
     x: NonNull<u8>,
     len: usize,
+    cold: usize,
 }
 impl Code {
     fn new() -> Option<Self> {
@@ -148,6 +170,7 @@ impl Code {
             w: NonNull::new(w.cast())?,
             x: NonNull::new(x.cast())?,
             len: 0,
+            cold: SIZE,
         })
     }
     fn addr(&self, n: usize) -> u64 {
@@ -155,14 +178,22 @@ impl Code {
     }
     fn append(&mut self, b: &[u8]) -> usize {
         let at = self.len;
-        assert!(at + b.len() <= SIZE);
+        assert!(at + b.len() <= self.cold);
         unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.w.as_ptr().add(at), b.len()) };
         self.len += b.len();
         at
     }
+    fn append_cold(&mut self, b: &[u8]) -> usize {
+        assert!(b.len() <= self.cold - self.len);
+        self.cold -= b.len();
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), self.w.as_ptr().add(self.cold), b.len())
+        };
+        self.cold
+    }
     fn patch(&mut self, at: usize, target: usize) {
         let v = (target as i64 - at as i64 - 4) as i32;
-        assert!(at + 4 <= self.len);
+        assert!(at + 4 <= self.len || at >= self.cold && at + 4 <= SIZE);
         unsafe {
             std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), self.w.as_ptr().add(at), 4)
         }
@@ -189,15 +220,14 @@ const R8: u8 = 8;
 const R9: u8 = 9;
 const R10: u8 = 10;
 const R11: u8 = 11;
-const R12: u8 = 12;
+const TLB_BASE: u8 = 12;
 const BUD: u8 = 13;
 const G: u8 = 14;
 const CT: u8 = 15;
 // Global register mapping persists across translated blocks, including calls.
-const MAP: [(u8, u8); 9] = [
-    (5, BX),
-    (6, BP),
-    (7, R12),
+const MAP: [(u8, u8); 8] = [
+    (2, BX),
+    (8, BP),
     (10, R8),
     (11, R9),
     (12, R10),
@@ -213,11 +243,16 @@ fn lookup_index(pc: u64) -> usize {
 fn exec_bucket(vpn: u64) -> usize {
     ((vpn ^ (vpn >> 10) ^ (vpn >> 20)) as usize) & 1023
 }
-fn mapped(n: u8) -> Option<u8> {
-    MAP.iter().find(|(g, _)| *g == n).map(|(_, r)| *r)
+// Center the register file so every spill fits a signed byte displacement.
+const X_CENTER: usize = 16;
+fn x_offset(g: u8) -> i32 {
+    (g as i32 - X_CENTER as i32) * 8
 }
 #[derive(Default)]
 struct E {
+    region: Region,
+    // A spill leaves its source live until another instruction or label.
+    spill: Option<(usize, u8, u8)>,
     v: Vec<u8>,
 }
 impl E {
@@ -270,6 +305,9 @@ impl E {
     fn indexed(&mut self, w: bool, op: &[u8], r: u8, base: u8, index: u8, off: i32) {
         self.rex(w, r, index, base);
         self.v.extend(op);
+        self.sib(r, base, index, 0, off);
+    }
+    fn sib(&mut self, r: u8, base: u8, index: u8, scale: u8, off: i32) {
         let mode = if off == 0 && base & 7 != 5 {
             0
         } else if i8::try_from(off).is_ok() {
@@ -278,7 +316,7 @@ impl E {
             0x80
         };
         self.b(mode | ((r & 7) << 3) | 4);
-        self.b(((index & 7) << 3) | (base & 7));
+        self.b((scale << 6) | ((index & 7) << 3) | (base & 7));
         if mode == 0x40 {
             self.b(off as u8)
         } else if mode == 0x80 {
@@ -333,8 +371,12 @@ impl E {
             self.b(0xc0 | (k << 3) | (r & 7));
             self.b(v as u8)
         } else {
-            self.b(0x81);
-            self.b(0xc0 | (k << 3) | (r & 7));
+            if r == A {
+                self.b(5 + (k << 3));
+            } else {
+                self.b(0x81);
+                self.b(0xc0 | (k << 3) | (r & 7));
+            }
             self.d(v)
         }
     }
@@ -343,14 +385,37 @@ impl E {
             return;
         }
         self.rex(w, 0, 0, r);
-        self.b(0xc1);
+        self.b(if n == 1 { 0xd1 } else { 0xc1 });
         self.b(0xc0 | (k << 3) | (r & 7));
-        self.b(n)
+        if n != 1 {
+            self.b(n)
+        }
     }
     fn shift_cl(&mut self, w: bool, r: u8, k: u8) {
         self.rex(w, 0, 0, r);
         self.b(0xd3);
         self.b(0xc0 | (k << 3) | (r & 7))
+    }
+    fn shift_reg(&mut self, w: bool, r: u8, src: u8, count: u8, k: u8) {
+        if std::is_x86_feature_detected!("bmi2") {
+            // SHLX, SHRX and SARX read the count without clobbering RCX.
+            let pp = match k {
+                4 => 1,
+                5 => 3,
+                _ => 2,
+            };
+            self.v.extend([
+                0xc4,
+                0xe2 ^ ((r & 8) << 4) ^ ((src & 8) << 2),
+                ((w as u8) << 7) | ((!count & 15) << 3) | pp,
+                0xf7,
+                0xc0 | ((r & 7) << 3) | (src & 7),
+            ]);
+        } else {
+            self.mov(C, count);
+            self.mov(r, src);
+            self.shift_cl(w, r, k);
+        }
     }
     fn set(&mut self, r: u8, c: u8) {
         self.b(0x40 | (r >> 3));
@@ -371,49 +436,100 @@ impl E {
         self.v[at..at + 4].copy_from_slice(&((to as i64 - at as i64 - 4) as i32).to_le_bytes())
     }
     fn here(&mut self, at: usize) {
+        self.spill = None;
         self.patch(at, self.v.len())
+    }
+    fn forwarded(&self, g: u8) -> Option<u8> {
+        self.spill
+            .filter(|&(pc, rd, _)| pc == self.v.len() && rd == g)
+            .map(|(_, _, r)| r)
     }
     fn get(&mut self, g: u8, tmp: u8) -> u8 {
         if g == 0 {
             self.rr(false, 0x31, tmp, tmp);
             tmp
-        } else if let Some(r) = mapped(g) {
+        } else if let Some(r) = self.mapped(g) {
             r
         } else {
-            self.load(tmp, G, g as i32 * 8);
+            if let Some(r) = self.forwarded(g) {
+                self.mov(tmp, r);
+            } else {
+                self.load(tmp, G, x_offset(g));
+            }
             tmp
         }
     }
     fn put(&mut self, g: u8, r: u8) {
         if g != 0 {
-            if let Some(d) = mapped(g) {
+            if let Some(d) = self.mapped(g) {
                 self.mov(d, r)
             } else {
-                self.save(G, g as i32 * 8, r)
+                self.save(G, x_offset(g), r);
+                self.spill = Some((self.v.len(), g, r));
             }
         }
     }
-    fn call_context(&mut self, target: i32) {
+    fn memory_value(&mut self, i: Ins, base: u8, index: Option<u8>, disp: i32) {
+        let f = i.f;
+        let n = 1 << (f & 3);
+        let write = i.op == 0x23;
+        let access = |e: &mut E, w: bool, op: &[u8], r: u8| {
+            if let Some(index) = index {
+                e.indexed(w, op, r, base, index, disp);
+            } else {
+                e.mem(w, op, r, base, disp);
+            }
+        };
+        if write {
+            let r = self.get(i.b, C);
+            if n == 2 {
+                self.b(0x66)
+            }
+            if n == 1 && (4..8).contains(&r) {
+                self.b(0x40)
+            }
+            access(self, n == 8, &[if n == 1 { 0x88 } else { 0x89 }], r);
+        } else {
+            let r = self.mapped(i.rd).unwrap_or(C);
+            if n == 4 && f == 2 {
+                access(self, true, &[0x63], r)
+            } else if n <= 2 {
+                access(
+                    self,
+                    f < 4,
+                    &[
+                        0x0f,
+                        match (n, f < 4) {
+                            (1, true) => 0xbe,
+                            (2, true) => 0xbf,
+                            (1, false) => 0xb6,
+                            _ => 0xb7,
+                        },
+                    ],
+                    r,
+                )
+            } else {
+                access(self, n == 8, &[0x8b], r)
+            }
+            self.put(i.rd, r);
+        }
+    }
+    fn update_status(&mut self, op: u8) {
         // The entry trampoline keeps six guest registers in SysV caller-save
         // registers. Preserve those across the board callback and align RSP.
         for r in [SI, DI, R8, R9, R10, R11, D] {
             self.push(r);
         }
         self.mov(DI, CT);
-        self.mem(false, &[0xff], 2, CT, target);
+        self.imm(SI, op as u64);
+        self.mov(D, A);
+        self.mem(false, &[0xff], 2, CT, UPDATE_STATUS);
         for r in [D, R11, R10, R9, R8, DI, SI] {
             self.pop(r);
         }
     }
     fn finish(&mut self, ops: i32) {
         self.alu_i(true, BUD, 5, ops)
-    }
-    fn fail(&mut self, pc: u64, done: i32, reason: u32, relative: bool) -> usize {
-        self.finish(done);
-        self.imm(A, reason as u64);
-        self.save(CT, WHY, A);
-        self.guest_pc(A, pc, relative);
-        self.j(None)
     }
     fn push(&mut self, r: u8) {
         if r >= 8 {
@@ -428,43 +544,48 @@ impl E {
         self.b(0x58 | (r & 7))
     }
 }
+#[derive(Clone, Copy)]
+enum Dispatch {
+    Direct,
+    Indirect,
+    Return,
+}
 struct Trampoline {
     enter: usize,
     exit: usize,
-    dispatch: usize,
+    dispatch: [usize; 3],
+    slow: usize,
     interpret: usize,
+    page_exits: usize,
+    end: usize,
+    relative_fault: [usize; super::cpu::BLOCK_LEN],
 }
 fn trampoline(code: &mut Code) -> Trampoline {
     let mut e = E::default();
-    for r in [BX, BP, R12, BUD, G, CT] {
+    for r in [BX, BP, TLB_BASE, BUD, G, CT] {
         e.push(r)
     }
     e.mov(CT, DI);
     e.mov(A, SI);
     e.load(G, CT, X);
     e.load(BUD, CT, REM);
+    e.load(TLB_BASE, CT, PAGES);
     for (g, r) in MAP {
-        e.load(r, G, g as i32 * 8)
+        e.load(r, G, x_offset(g))
     }
-    e.imm(D, 3);
-    e.mem(false, &[0x3b], D, CT, ROUND);
-    let integer_entry = e.j(Some(2));
-    e.mem(false, &[0x0f, 0xae], 3, CT, SAVED); // stmxcsr
-    e.mem(false, &[0x0f, 0xae], 2, CT, MXCSR); // ldmxcsr
-    e.here(integer_entry);
     e.v.extend([0xff, 0xe0]); // jmp rax
     let exit = e.v.len();
-    e.imm(D, 3);
-    e.mem(false, &[0x3b], D, CT, ROUND);
-    let integer_exit = e.j(Some(2));
+    e.mem(false, &[0x83], 7, CT, FP_ACTIVE);
+    e.b(0);
+    let integer_exit = e.j(Some(4));
     e.mem(false, &[0x0f, 0xae], 3, CT, FLAGS);
     e.mem(false, &[0x0f, 0xae], 2, CT, SAVED);
     e.here(integer_exit);
     for (g, r) in MAP {
-        e.save(G, g as i32 * 8, r)
+        e.save(G, x_offset(g), r)
     }
     e.save(CT, REM, BUD);
-    for r in [CT, G, BUD, R12, BP, BX] {
+    for r in [CT, G, BUD, TLB_BASE, BP, BX] {
         e.pop(r)
     }
     e.b(0xc3);
@@ -473,31 +594,76 @@ fn trampoline(code: &mut Code) -> Trampoline {
     e.save(CT, WHY, D);
     let leave = e.j(None);
     e.patch(leave, exit);
-    let dispatch = e.v.len();
-    // rax is next guest PC. Dynamic targets use an exact-tag checked code table.
-    e.mov(C, A);
-    e.shift(true, C, 5, 1);
-    e.mov(D, A);
-    e.shift(true, D, 5, 14);
-    e.rr(true, 0x31, C, D);
-    e.alu_i(false, C, 4, (LOOK - 1) as i32);
-    e.shift(true, C, 4, 4);
-    e.load(D, CT, LOOKUP);
-    e.rr(true, 0x01, C, D);
-    e.mem(true, &[0x3b], A, C, 0);
-    let miss = e.j(Some(5));
-    e.load(D, C, 8);
-    e.mov(C, A);
-    e.alu_i(true, C, 4, -4096);
-    e.save(CT, GUEST_PAGE, C);
-    e.v.extend([0xff, 0xe2]);
-    e.patch(miss, exit);
+    // Share the debit and PC relocation across all precise fault sites
+    // with the same number of retired instructions.
+    let relative_fault = std::array::from_fn(|n| {
+        let at = e.v.len();
+        e.finish(n as i32);
+        e.mem(true, &[0x03], A, CT, GUEST_PAGE);
+        let fault = e.j(None);
+        e.patch(fault, interpret);
+        at
+    });
+    let relative_exit = e.v.len();
+    e.mem(true, &[0x03], A, CT, GUEST_PAGE);
+    let leave = e.j(None);
+    e.patch(leave, exit);
+
+    // Lookup hits consume RAX for the page base. Recover the exact PC
+    // from the validated entry only when it names an interpreted block.
+    let slow = e.v.len();
+    e.v.extend([0x48, 0x8b, 0x04, 0xca]); // mov rax,[rdx+rcx*8]
+    let leave = e.j(None);
+    e.patch(leave, interpret);
+    // Distinguish direct, indirect and return targets for the host branch
+    // predictor, without replicating the lookup inside translated blocks.
+    let dispatch = std::array::from_fn(|_| {
+        let start = e.v.len();
+        // Keep the low zero bit of the aligned PC for scaled addressing.
+        // The masked index never includes the wrapped bits of RORX.
+        if std::is_x86_feature_detected!("bmi2") {
+            e.v.extend([0xc4, 0xe3, 0x7b, 0xf0, 0xc8, 13]);
+        } else {
+            e.rr(false, 0x89, C, A);
+            e.shift(false, C, 5, 13);
+        }
+        e.rr(false, 0x31, C, A);
+        e.alu_i(false, C, 4, ((LOOK - 1) * 2) as i32);
+        e.load(D, CT, LOOKUP);
+        e.v.extend([0x48, 0x3b, 0x04, 0xca]); // cmp rax,[rdx+rcx*8]
+        let alternate = e.j(Some(5));
+        let hit = e.v.len();
+        e.alu_i(true, A, 4, -4096);
+        e.save(CT, GUEST_PAGE, A);
+        e.v.extend([0xff, 0x64, 0xca, 8]); // jmp [rdx+rcx*8+8]
+        e.here(alternate);
+        e.alu_i(false, C, 6, 2);
+        e.v.extend([0x48, 0x3b, 0x04, 0xca]);
+        let other = e.j(Some(4));
+        e.patch(other, hit);
+        let miss = e.j(None);
+        e.patch(miss, exit);
+        start
+    });
+    // A direct relocatable edge can exit only to an aligned offset in
+    // its own guest page. Emit these ten-byte landing sites just once.
+    let page_exits = e.v.len();
+    for pc in (0..4096).step_by(2) {
+        debug_assert_eq!(e.v.len(), page_exits + pc * 5);
+        e.imm(A, pc as u64);
+        let leave = e.j(None);
+        e.patch(leave, relative_exit);
+    }
     let base = code.append(&e.v);
     Trampoline {
         enter: base,
         exit: base + exit,
-        dispatch: base + dispatch,
+        dispatch: dispatch.map(|d| base + d),
+        slow: base + slow,
         interpret: base + interpret,
+        page_exits: base + page_exits,
+        end: code.len,
+        relative_fault: relative_fault.map(|pos| base + pos),
     }
 }
 #[derive(Clone, Copy)]
@@ -512,8 +678,44 @@ struct CodeKey {
     pc: u64,
     revision: u64,
     features: u8,
+    // Only the final halfword of a page can need a second mapping.
+    continuation: u16,
+}
+#[derive(Clone, Copy)]
+enum Edge {
+    Taken(u8),
+    Fallthrough,
+    Guarded,
+}
+#[derive(Clone, Copy)]
+struct Link {
+    at: u32,
+    skip: u16,
+    kind: Edge,
+}
+impl Link {
+    fn falls_into(self, end: usize) -> bool {
+        self.skip == 0
+            && match self.kind {
+                Edge::Taken(_) => false,
+                Edge::Fallthrough => self.at as usize + 4 == end,
+                Edge::Guarded => self.at as usize + 9 == end,
+            }
+    }
+    fn patch(self, code: &mut Code, entry: usize) {
+        // A single edge starts as JLE exit; JMP exit. If the jump can't
+        // be removed by layout, turn the pair into JG target; JMP exit.
+        let at = self.at as usize;
+        code.patch(at, entry + self.skip as usize);
+        if matches!(self.kind, Edge::Guarded) {
+            // Each guard starts with a two-byte Jcc before the checked
+            // displacement. Only the owning hart patches its code.
+            unsafe { code.w.as_ptr().add(at - 1).write(0x8f) };
+        }
+    }
 }
 struct InstructionPage {
+    regions: Vec<Region>,
     image: Box<[u8; 4096]>,
     checked_at: u64,
     revision: u64,
@@ -523,30 +725,37 @@ struct Translations {
     stub: Trampoline,
     compiler: Compiler,
     blocks: HashMap<CodeKey, BlockState>,
-    pending: HashMap<CodeKey, (usize, Vec<usize>)>,
+    pending: HashMap<CodeKey, (Link, Vec<Link>)>,
     pages: HashMap<u64, InstructionPage>,
     seen: Box<[u64]>,
     serial: u64,
 }
+#[derive(Default)]
 struct AccessBank {
-    read: Box<[Page]>,
-    write: Box<[Page]>,
-    touched_read: Vec<usize>,
-    touched_write: Vec<usize>,
+    slots: Box<[Slot]>,
+    touched: Vec<usize>,
 }
 impl AccessBank {
-    fn new(translated: bool) -> Self {
-        Self {
-            read: pages(translated),
-            write: pages(translated),
-            touched_read: Vec::new(),
-            touched_write: Vec::new(),
+    fn ensure(&mut self) {
+        if self.slots.is_empty() {
+            // All-zero tags cannot match outside slot zero. Leave unused
+            // pages physically unbacked until the first access.
+            self.slots = unsafe { Box::<[Slot]>::new_zeroed_slice(TLB).assume_init() };
+            self.slots[0] = [Page {
+                tag: u64::MAX,
+                bias: 0,
+            }; 2];
         }
     }
-    fn ensure(&mut self) {
-        if self.read.is_empty() {
-            self.read = pages(true);
-            self.write = pages(true);
+    fn clear(&mut self) {
+        for i in self.touched.drain(..) {
+            self.slots[i] = [EMPTY; 2];
+        }
+        if let Some(z) = self.slots.first_mut() {
+            *z = [Page {
+                tag: u64::MAX,
+                bias: 0,
+            }; 2];
         }
     }
 }
@@ -559,23 +768,34 @@ struct Native {
     banks: [AccessBank; 2],
     epoch: u64,
 }
+pub(super) enum Resume {
+    Dispatch,
+    Interpret,
+    Interrupt,
+    Ecall,
+    Sret,
+}
 pub(super) struct Outcome {
     pub pc: u64,
     pub done: usize,
-    pub fallback: bool,
-    pub resample: bool,
+    pub resume: Resume,
 }
 impl Native {
     fn new(translated: bool) -> Self {
+        let mut banks = [AccessBank::default(), AccessBank::default()];
+        if translated {
+            banks[0].ensure();
+        }
         Self {
             lookup: {
                 // Empty executable slots may be untouched zero pages. Only
-                // PC zero can match a zero tag, and only at its own hash slot.
+                // PC zero can match a zero tag, in either slot of its pair.
                 let mut slots = unsafe { Box::<[Entry]>::new_zeroed_slice(LOOK).assume_init() };
                 slots[lookup_index(0)] = MISS;
+                slots[lookup_index(0) ^ 1] = MISS;
                 slots
             },
-            banks: [AccessBank::new(translated), AccessBank::new(false)],
+            banks,
             epoch: u64::MAX,
             serial: 0,
             code_epoch: u64::MAX,
@@ -591,20 +811,7 @@ impl Native {
     }
     fn reset_data(&mut self, epoch: u64) {
         for bank in &mut self.banks {
-            if bank.read.is_empty() {
-                continue;
-            }
-            for i in bank.touched_read.drain(..) {
-                bank.read[i] = EMPTY;
-            }
-            for i in bank.touched_write.drain(..) {
-                bank.write[i] = EMPTY;
-            }
-            for slots in [&mut bank.read, &mut bank.write] {
-                if let Some(z) = slots.first_mut() {
-                    z.tag = u64::MAX;
-                }
-            }
+            bank.clear();
         }
         self.epoch = epoch;
     }
@@ -613,17 +820,28 @@ impl Native {
         let tag = page_tag(va);
         let i = (va >> 12) as usize & (TLB - 1);
         for bank in &mut self.banks {
-            for cache in [&mut bank.read, &mut bank.write] {
-                if let Some(e) = cache.get_mut(i)
-                    && e.tag == tag
-                {
-                    // Distinguish invalidated from untouched slots for sparse reset.
-                    e.tag = u64::MAX;
+            if let Some(slot) = bank.slots.get_mut(i) {
+                for e in slot {
+                    if e.tag == tag {
+                        e.tag = u64::MAX;
+                    }
                 }
+            }
+        }
+        // The previous page's last instruction may also fetch from this
+        // mapping. No direct link is ever patched to that instruction.
+        let previous = tag.wrapping_sub(2);
+        let index = lookup_index(previous);
+        for i in [index, index ^ 1] {
+            let entry = &mut self.lookup[i];
+            if entry.tag == previous {
+                entry.tag = u64::MAX - 2;
+                self.executable_buckets[exec_bucket(previous >> 12)] -= 1;
             }
         }
         let used = &mut self.executable_buckets[exec_bucket(vpn)];
         if *used != 0 {
+            // Each aligned pair of PCs hashes to both adjacent slots.
             for off in (0..4096).step_by(2) {
                 let e = &mut self.lookup[lookup_index((vpn << 12) | off)];
                 if e.code != 0 && e.tag & 1 == 0 && e.tag >> 12 == vpn {
@@ -639,19 +857,14 @@ impl Native {
         }
         let tag = page_tag(va);
         let bank = &mut self.banks[sum];
-        if bank.read.is_empty() {
-            return;
-        }
-        let (cache, touched) = if kind == 1 {
-            (&mut bank.read, &mut bank.touched_read)
-        } else {
-            (&mut bank.write, &mut bank.touched_write)
-        };
         let i = (va >> 12) as usize & (TLB - 1);
-        if i != 0 && cache[i].tag == 0 {
-            touched.push(i);
+        let Some(slot) = bank.slots.get_mut(i) else {
+            return;
+        };
+        if i != 0 && slot[0].tag == 0 && slot[1].tag == 0 {
+            bank.touched.push(i);
         }
-        cache[i] = Page {
+        slot[kind - 1] = Page {
             tag,
             bias: ptr.wrapping_sub(va),
         };
@@ -665,10 +878,10 @@ impl Native {
         budget: usize,
     ) -> Option<Outcome> {
         let pc = h.pc;
-        if pc & 1 != 0 || pc & 4095 == 4094 {
+        if pc & 1 != 0 {
             return None;
         }
-        if translations.code.len > SIZE - 65536
+        if translations.code.cold - translations.code.len < 65536
             || translations.pages.len() > 3072
             || translations.blocks.len() >= 131072
         {
@@ -698,6 +911,8 @@ impl Native {
         let entry = self.lookup[index];
         let entrypoint = if entry.tag == pc {
             entry.code
+        } else if self.lookup[index ^ 1].tag == pc {
+            self.lookup[index ^ 1].code
         } else {
             let physical = h.translate(b, pc, 0).ok()?;
             let ppn = physical >> 12;
@@ -708,6 +923,7 @@ impl Native {
                         && page.image.as_ref() != &snapshot
                     {
                         page.image.copy_from_slice(&snapshot);
+                        page.regions = Region::find(&snapshot);
                         page.revision = page.revision.wrapping_add(1);
                     }
                     page.checked_at = h.instruction_fence;
@@ -719,6 +935,7 @@ impl Native {
                     translations.pages.insert(
                         ppn,
                         InstructionPage {
+                            regions: Region::find(&image),
                             image,
                             checked_at: h.instruction_fence,
                             revision: 0,
@@ -733,7 +950,15 @@ impl Native {
             // of where each process maps it. Materialize the true VA on exits,
             // traps, AUIPC and link-register writes.
             let relative = pc != physical;
+            // Decode both halves through the normal fetch path before
+            // reusing code, even when the physical first page is shared.
+            let continuation = if pc & 4095 == 4094 {
+                (super::cpu::Blocks::get(decoded, h, b).ok()?[0].raw >> 16) as u16
+            } else {
+                0
+            };
             let key = CodeKey {
+                continuation,
                 pc: physical,
                 revision,
                 features: h.data_translation() as u8 | ((relative as u8) << 1),
@@ -758,7 +983,7 @@ impl Native {
                         // snapshot they differ from (a guest store before FENCE.I).
                         let mut off = (pc & 4095) as usize;
                         if !ops.iter().all(|op| {
-                            let n = op.len as usize;
+                            let n = (op.len as usize).min(4096 - off);
                             let matches =
                                 page.image.get(off..off + n) == Some(&op.raw.to_le_bytes()[..n]);
                             off += n;
@@ -770,7 +995,7 @@ impl Native {
                     let mut extended = [Ins::default(); 48];
                     let mut len = ops.len();
                     extended[..len].copy_from_slice(ops);
-                    if len == 16
+                    if len == super::cpu::BLOCK_LEN
                         && !matches!(ops[len - 1].op, 0 | 0x63 | 0x67 | 0x6f | 0x73 | 0x0f)
                         && let Some(page) = translations.pages.get(&ppn)
                     {
@@ -781,7 +1006,22 @@ impl Native {
                                 u32::from_le_bytes(page.image[off..off + 4].try_into().unwrap());
                             let i = Ins::new(if raw & 3 == 3 { raw } else { raw & 0xffff });
                             if !h.isa.permits(i)
-                                || !matches!(i.op, 3 | 0x23 | 0x13 | 0x1b | 0x33 | 0x3b | 0x63)
+                                || !matches!(
+                                    i.op,
+                                    3 | 0x23
+                                        | 7
+                                        | 0x27
+                                        | 0x43
+                                        | 0x47
+                                        | 0x4b
+                                        | 0x4f
+                                        | 0x53
+                                        | 0x13
+                                        | 0x1b
+                                        | 0x33
+                                        | 0x3b
+                                        | 0x63
+                                )
                             {
                                 break;
                             }
@@ -798,9 +1038,17 @@ impl Native {
             };
             let addr = translations
                 .code
-                .addr(block.unwrap_or(translations.stub.interpret));
+                .addr(block.unwrap_or(translations.stub.slow));
+            // Keep the displaced target reachable. Alternating indirect
+            // branches must not repeatedly translate each other out of line.
             if entry.code != 0 && entry.tag & 1 == 0 {
-                self.executable_buckets[exec_bucket(entry.tag >> 12)] -= 1;
+                let old = std::mem::replace(&mut self.lookup[index ^ 1], entry);
+                if old.code != 0 && old.tag & 1 == 0 {
+                    self.executable_buckets[exec_bucket(old.tag >> 12)] -= 1;
+                }
+                if old.code == 0 {
+                    self.touched_lookup.push(index ^ 1);
+                }
             }
             self.executable_buckets[exec_bucket(pc >> 12)] += 1;
             if entry.code == 0 {
@@ -812,7 +1060,7 @@ impl Native {
             };
             addr
         };
-        if entrypoint == translations.code.addr(translations.stub.interpret) {
+        if entrypoint == translations.code.addr(translations.stub.slow) {
             return None;
         }
         let (ptr, base, len) = b.native_ram()?;
@@ -825,24 +1073,19 @@ impl Native {
         // An unused SUM=1 bank need not be mapped into the host process.
         // The first native attempt exits to the normal CSR path and returns
         // here with SUM set; only then can translated code select either bank.
-        let can_sum = supervisor && !self.banks[1].read.is_empty();
-        let views = self
-            .banks
-            .each_ref()
-            .map(|b| [b.read.as_ptr(), b.write.as_ptr()]);
+        let can_sum = supervisor && !self.banks[1].slots.is_empty();
+        let views = self.banks.each_ref().map(|b| b.slots.as_ptr());
         let mut cx = Context {
-            x: h.x.as_mut_ptr(),
+            x: h.x.as_mut_ptr().wrapping_add(X_CENTER),
             ram_base: base,
             guest_page: pc & !4095,
             ram_bias: ptr.wrapping_sub(base),
             ram_last: len,
-            read: views[sum][0],
-            write: views[sum][1],
+            pages: views[sum],
             access_views: views,
-            supervisor_user_access: can_sum as u32,
-            loop_bias: [0; 2],
-            loop_left: 0,
-            loop_initial: 0,
+            can_sum,
+            loop_bias: std::mem::MaybeUninit::uninit(),
+            loop_left: std::mem::MaybeUninit::uninit(),
             lookup: self.lookup.as_ptr(),
             remaining: budget as i64,
             reason: 0,
@@ -854,20 +1097,18 @@ impl Native {
             saved: 0,
             flags: 0,
             dirty: 0,
-            irq_mask: [
-                h.interrupt_mask(h.csrs[0x300] & !2),
-                h.interrupt_mask(h.csrs[0x300] | 2),
-            ],
-            soft_irq: h.csrs[0x344],
             bus: (b as *const B).cast(),
-            irq: irq_line::<B>,
+            update_status: update_status::<B>,
+            supervisor: h.mode == 1,
+            fp_active: 0,
+            frm: (h.csrs[3] >> 5) as u32,
             allowed_status: u32::from(h.mode >= 1),
-            status_ptr: h.csrs.as_mut_ptr().wrapping_add(0x300),
             round: if h.csrs[0x300] & (3 << 13) == 0 {
-                255
+                u32::MAX
             } else {
                 (h.csrs[3] >> 5) as u32
             },
+            csrs: h.csrs.as_mut(),
         };
         // The module emits only our own fixed instruction encodings into an RX
         // mapping, with guest addresses checked before generating host RAM accesses.
@@ -877,8 +1118,11 @@ impl Native {
         if cx.dirty != 0 {
             h.csrs[0x300] |= 3 << 13;
         }
-        if cx.flags & 32 != 0 {
-            h.csrs[3] |= 1;
+        // MXCSR and fflags agree on rounding, but encode exceptions
+        // differently. Invalid operations still go to the exact FP path.
+        if cx.flags & 0x3c != 0 {
+            // MXCSR bits 2..5 are DZ, OF, UF, NX, in reverse order.
+            h.csrs[3] |= u64::from((cx.flags as u8 & 0x3c).reverse_bits() >> 2);
             h.csrs[0x300] |= 3 << 13;
         }
         let done = (budget as i64 - cx.remaining) as usize;
@@ -891,8 +1135,14 @@ impl Native {
         Some(Outcome {
             pc,
             done,
-            fallback: cx.reason == 1,
-            resample: cx.reason == 2,
+            resume: match cx.reason {
+                0 => Resume::Dispatch,
+                1 => Resume::Interpret,
+                2 => Resume::Interrupt,
+                0x73 => Resume::Ecall,
+                0x10200073 => Resume::Sret,
+                _ => unreachable!(),
+            },
         })
     }
 }
@@ -914,8 +1164,8 @@ impl Translations {
     fn clear(&mut self) {
         self.blocks.clear();
         self.pending.clear();
-        self.code.len = 0;
-        self.stub = trampoline(&mut self.code);
+        self.code.len = self.stub.end;
+        self.code.cold = SIZE;
         self.pages.clear();
         self.seen.fill(0);
         self.serial = self.serial.wrapping_add(1);
@@ -927,81 +1177,93 @@ impl Translations {
             key.pc
         };
         let c = &mut self.compiler;
+        c.e.region = self
+            .pages
+            .get(&(key.pc >> 12))
+            .and_then(|p| p.regions.iter().find(|r| r.contains(start)))
+            .copied()
+            .unwrap_or_default();
         c.begin(
             start,
             h.data_translation(),
             h.isa.has(super::Isa::C),
             key.features & 2 != 0,
         );
-        if extended.len() > ops.len()
-            && extended.iter().filter(|i| matches!(i.op, 3 | 0x23)).count() >= 4
-            && let Some(plan) = LoopPlan::analyze(start, extended, c.translated, c.compressed)
+        if let Some(plan) =
+            LoopPlan::analyze(start, extended, c.translated, c.compressed, c.e.region)
         {
+            let long = extended.len() > ops.len();
             if plan.can_elide() {
-                c.loop_elided_version(plan, extended, true);
+                c.loop_elided_version(plan, extended, long);
             }
-            c.loop_version(plan, extended, true);
-        } else if let Some(plan) = LoopPlan::simple_analyze(start, ops, c.translated, c.compressed)
-        {
-            c.loop_version(plan, ops, false);
+            c.loop_version(plan, extended, long);
         }
-        let mut next = 0;
-        for (index, &i) in ops.iter().enumerate() {
-            if index < next {
-                continue;
-            }
-            let group = c.memory_run(&ops[index..]);
-            if group != 0 {
-                next = index + group;
-                continue;
-            }
-            // A straight-line read/modify/write may reuse a checked write
-            // translation. Never assume that read permission implies write.
-            let rest = &ops[index + 1..];
-            c.reuse_load = i.op == 3
-                && i.rd != i.a
-                && rest
-                    .iter()
-                    .find(|op| {
-                        !matches!(op.op, 0x13 | 0x1b | 0x33 | 0x3b)
-                            || op.rd == i.a
-                            || matches!(op.op, 0x33 | 0x3b) && op.word >> 25 == 1 && op.f != 0
-                    })
-                    .is_some_and(|op| {
-                        op.op == 0x23 && op.a == i.a && op.imm == i.imm && (op.f & 3) == (i.f & 3)
-                    });
-            if !c.emit(i) {
-                break;
-            }
-        }
+        c.emit_block(ops);
         if c.done == 0 {
             self.pending.remove(&key);
             self.blocks.insert(key, BlockState::Slow);
             return None;
         }
-        c.end();
-        let at = self.code.append(&c.e.v);
+        let hot = c.end();
+        let pending = self.pending.remove(&key);
+        // With no intervening block, a terminal jump to this entry can
+        // disappear entirely. No published entry points into its operand.
+        let end = self.code.len;
+        if let Some((first, more)) = &pending
+            && (first.falls_into(end) || more.iter().any(|link| link.falls_into(end)))
+        {
+            self.code.len -= 5;
+        }
+        let at = self.code.append(&c.e.v[..hot]);
+        let split = self.code.append_cold(&c.e.v[hot..]);
+        let cold = self.code.append_cold(&c.cold.v);
+        let offset = |pos: usize| {
+            if pos < hot {
+                at + pos
+            } else {
+                split + (pos - hot)
+            }
+        };
+        for &(pos, target) in &c.fixups {
+            let (src, dest) = match target {
+                Target::Exit => (offset(pos), self.stub.exit),
+                Target::Dispatch(kind) => (offset(pos), self.stub.dispatch[kind as usize]),
+                Target::Cold(off) => (offset(pos), cold + off),
+                Target::Split(off) => (offset(pos), offset(off)),
+                Target::Budget => (cold + pos, self.stub.exit),
+                Target::Page(pc) => (offset(pos), self.stub.page_exits + pc as usize * 5),
+                Target::ColdPage(pc) => (cold + pos, self.stub.page_exits + pc as usize * 5),
+                Target::Fault(prefix) => (
+                    cold + pos,
+                    if c.relative {
+                        self.stub.relative_fault[prefix as usize]
+                    } else {
+                        self.stub.interpret
+                    },
+                ),
+            };
+            self.code.patch(src, dest);
+        }
         self.blocks.insert(key, BlockState::Code(at));
-        if let Some((first, more)) = self.pending.remove(&key) {
-            self.code.patch(first, at);
-            for pos in more {
-                self.code.patch(pos, at)
+        if let Some((first, more)) = pending {
+            for link in std::iter::once(first).chain(more) {
+                if !link.falls_into(end) {
+                    link.patch(&mut self.code, at);
+                }
             }
         }
-        for &p in &c.exits {
-            self.code.patch(at + p, self.stub.exit)
-        }
-        for &p in &c.dispatches {
-            self.code.patch(at + p, self.stub.dispatch)
-        }
         for &(target, loc) in &c.links {
-            let loc = at + loc;
+            let loc = Link {
+                at: offset(loc.at as usize) as u32,
+                ..loc
+            };
             let target = CodeKey {
                 pc: (key.pc & !4095) | (target & 4095),
+                continuation: 0,
                 ..key
             };
             match self.blocks.get(&target) {
-                Some(BlockState::Code(dest)) => self.code.patch(loc, *dest),
+                Some(BlockState::Code(dest)) => loc.patch(&mut self.code, *dest),
                 Some(BlockState::Slow) => {}
                 None => match self.pending.entry(target) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1016,9 +1278,26 @@ impl Translations {
         Some(at)
     }
 }
+// Hot code branches to the trampoline or a block-local cold stub.
+// Cold stubs restore the precise PC before leaving native code.
+#[derive(Clone, Copy)]
+enum Target {
+    Exit,
+    Dispatch(Dispatch),
+    Cold(usize),
+    Split(usize),
+    Budget,
+    Page(u16),
+    ColdPage(u16),
+    Fault(u8),
+}
 #[derive(Default)]
 struct Compiler {
     e: E,
+    // Keep precise fault exits and budget exhaustion paths out of the
+    // instruction stream followed by successfully chained blocks.
+    cold: E,
+    fixups: Vec<(usize, Target)>,
     pc: u64,
     start_page: u64,
     relative: bool,
@@ -1028,12 +1307,14 @@ struct Compiler {
     compressed: bool,
     fma: bool,
     fp_written: bool,
-    exits: Vec<usize>,
-    dispatches: Vec<usize>,
-    links: Vec<(u64, usize)>,
+    doubles: [Option<u8>; 8],
+    reservation_cleared: bool,
+    fp_enabled: bool,
+    fp_round: Option<u8>,
+    body: u16,
+    links: Vec<(u64, Link)>,
+    splits: Vec<(usize, u64, i32, Option<Ins>)>,
     faults: Vec<(usize, u64, i32)>,
-    checked: Option<(u8, u64, u8)>,
-    reuse_load: bool,
     fast_loop: Option<LoopPlan>,
 }
 impl Compiler {
@@ -1041,10 +1322,15 @@ impl Compiler {
     // recursively, so machine bytes and fixups can reuse their high-water marks.
     fn begin(&mut self, pc: u64, translated: bool, compressed: bool, relative: bool) {
         self.e.v.clear();
-        self.exits.clear();
-        self.dispatches.clear();
+        self.e.spill = None;
+        self.e.enter_region();
+        self.body = self.e.v.len() as u16;
+        self.cold.region = self.e.region;
+        self.cold.v.clear();
+        self.fixups.clear();
         self.links.clear();
         self.faults.clear();
+        self.splits.clear();
         self.pc = pc;
         self.start_page = pc >> 12;
         self.relative = relative;
@@ -1054,8 +1340,10 @@ impl Compiler {
         self.done = 0;
         self.terminated = false;
         self.fp_written = false;
-        self.checked = None;
-        self.reuse_load = false;
+        self.doubles.fill(None);
+        self.reservation_cleared = false;
+        self.fp_enabled = false;
+        self.fp_round = None;
         self.fast_loop = None;
     }
     fn check(&mut self, cc: u8) {
@@ -1070,159 +1358,263 @@ impl Compiler {
         let Some(accounted) = self.loop_tail(target) else {
             return;
         };
-        if target >> 12 != self.start_page || target & 4095 == 4094 {
+        if !self.direct(target) {
             self.e.guest_pc(A, target, self.relative);
             if accounted {
+                self.e.leave_region();
                 self.e.rr(true, 0x85, BUD, BUD);
-                self.exits.push(self.e.j(Some(14)));
-                self.dispatches.push(self.e.j(None));
+                self.fixups.push((self.e.j(Some(14)), Target::Exit));
+                self.fixups
+                    .push((self.e.j(None), Target::Dispatch(Dispatch::Direct)));
             } else {
-                self.dynamic();
+                self.dynamic(Dispatch::Direct);
             }
             return;
         }
         if !accounted {
             self.e.finish(self.done);
         }
-        let link = self.e.j(Some(15));
-        self.links.push((target, link));
-        self.e.here(link);
-        self.e.guest_pc(A, target, self.relative);
-        self.exits.push(self.e.j(None));
+        // An intra-region jump bypasses the canonical entry. Its unlinked
+        // and out-of-budget paths must still restore the trampoline ABI.
+        let local = self.e.region.contains(target);
+        if !local {
+            self.e.leave_region();
+        }
+        self.edge(target, Edge::Guarded, local);
     }
-    fn dynamic(&mut self) {
+    fn direct(&self, target: u64) -> bool {
+        target >> 12 == self.start_page && target & 4095 != 4094
+    }
+    // Before linking, an outgoing edge returns its own target PC. The
+    // same stub services an expired budget after the edge is linked.
+    fn edge(&mut self, target: u64, kind: Edge, local: bool) {
+        let at = self.e.j(match kind {
+            Edge::Taken(cc) => Some(cc),
+            Edge::Fallthrough => None,
+            Edge::Guarded => Some(14),
+        });
+        let exit = if self.relative && !local {
+            Target::Page(target as u16)
+        } else {
+            Target::Cold(self.cold.v.len())
+        };
+        if matches!(kind, Edge::Guarded) {
+            self.fixups.push((self.e.j(None), exit));
+        }
+        self.links.push((
+            target,
+            Link {
+                at: at as u32,
+                skip: if local { self.body } else { 0 },
+                kind,
+            },
+        ));
+        self.fixups.push((at, exit));
+        if local {
+            self.cold.leave_region();
+        }
+        if !self.relative {
+            self.cold.imm(A, target);
+            self.fixups.push((self.cold.j(None), Target::Budget));
+        } else if local {
+            self.fixups
+                .push((self.cold.j(None), Target::ColdPage(target as u16)));
+        }
+    }
+    fn branch(&mut self, i: Ins, target: u64, next: u64) {
+        let cc = match i.f {
+            0 => 4,
+            1 => 5,
+            4 => 12,
+            5 => 13,
+            6 => 2,
+            7 => 3,
+            _ => unreachable!(),
+        };
+        self.done += 1;
+        self.counted_backedge();
+        let local = self.e.region.contains(target) && self.e.region.contains(next);
+        let direct = self.fast_loop.is_none()
+            && self.direct(target)
+            && self.direct(next)
+            && (self.body == 0 || local);
+        let e = &mut self.e;
+        let a = e.get(i.a, C);
+        let b = e.mapped(i.b).or_else(|| e.forwarded(i.b));
+        if direct {
+            e.finish(self.done);
+            self.fixups
+                .push((e.j(Some(14)), Target::Cold(self.cold.v.len())));
+        }
+        let compare = e.v.len();
+        if i.b == 0 {
+            e.rr(true, 0x85, a, a);
+        } else if let Some(b) = b {
+            e.rr(true, 0x39, a, b);
+        } else {
+            e.mem(true, &[0x3b], a, G, x_offset(i.b));
+        }
+        if direct {
+            // Debit both successors once. Re-evaluate only the comparison
+            // on expiry, so even the last branch retires at its true PC.
+            self.cold.v.extend_from_slice(&e.v[compare..]);
+            if self.relative && !local {
+                self.fixups
+                    .push((self.cold.j(Some(cc)), Target::ColdPage(target as u16)));
+                self.fixups
+                    .push((self.cold.j(None), Target::ColdPage(next as u16)));
+                self.edge(target, Edge::Taken(cc), false);
+            } else {
+                self.cold.v.extend([0x70 | (cc ^ 1), 0]);
+                let at = self.cold.v.len();
+                self.edge(target, Edge::Taken(cc), local);
+                self.cold.v[at - 1] = i8::try_from(self.cold.v.len() - at).unwrap() as u8;
+            }
+            self.edge(next, Edge::Fallthrough, local);
+        } else {
+            let other = self.e.j(Some(cc ^ 1));
+            self.tail(target);
+            self.e.here(other);
+            self.tail(next);
+        }
+        self.terminated = true;
+    }
+    fn dynamic(&mut self, kind: Dispatch) {
+        self.e.leave_region();
         self.e.finish(self.done);
-        self.exits.push(self.e.j(Some(14)));
-        self.dispatches.push(self.e.j(None));
+        self.fixups.push((self.e.j(Some(14)), Target::Exit));
+        self.fixups.push((self.e.j(None), Target::Dispatch(kind)));
     }
-    fn end(&mut self) {
+    fn end(&mut self) -> usize {
         if !self.terminated {
             self.tail(self.pc)
         }
+        // A span can cross a page even though each individual instruction
+        // is valid. Check its first access natively and link to the suffix.
+        // No register spill, interpreter round trip or repeated side effect.
+        let hot = self.e.v.len();
+        while let Some((at, pc, done, i)) = self.splits.pop() {
+            self.fixups.push((at, Target::Split(self.e.v.len())));
+            self.e.spill = None;
+            self.pc = pc;
+            self.done = done;
+            if let Some(i) = i {
+                self.reservation_cleared = false;
+                self.memory(i);
+                self.done += 1;
+                self.pc = pc.wrapping_add(i.len as u64);
+            }
+            self.tail(self.pc);
+        }
         let mut previous = None;
         for &(at, pc, done) in &self.faults {
-            if let Some((old_pc, old_done, stub)) = previous
-                && old_pc == pc
-                && old_done == done
-            {
-                self.e.patch(at, stub);
-            } else {
-                let stub = self.e.v.len();
-                self.e.here(at);
-                self.exits.push(self.e.fail(pc, done, 1, self.relative));
-                previous = Some((pc, done, stub));
-            }
+            let stub = match previous {
+                Some((old_pc, old_done, stub)) if pc == old_pc && done == old_done => stub,
+                _ => {
+                    let stub = self.cold.v.len();
+                    self.cold.leave_region();
+                    if !self.relative {
+                        self.cold.finish(done);
+                    }
+                    self.cold.imm(A, pc);
+                    self.fixups
+                        .push((self.cold.j(None), Target::Fault(done as u8)));
+                    previous = Some((pc, done, stub));
+                    stub
+                }
+            };
+            self.fixups.push((at, Target::Cold(stub)));
         }
+        hot
     }
-    fn arith(&mut self, i: Ins) -> bool {
-        let f = i.f;
-        let is_imm = matches!(i.op, 0x13 | 0x1b);
-        let word = matches!(i.op, 0x1b | 0x3b);
-        let fun = i.word >> 25;
-        let op = if is_imm {
-            match f {
-                0 => 0,
-                1 if (if word { fun } else { i.word >> 26 }) == 0 => 1,
-                2 if !word => 2,
-                3 if !word => 3,
-                4 if !word => 4,
-                5 if (if word { fun } else { i.word >> 26 }) == 0 => 5,
-                5 if (if word { fun } else { i.word >> 26 }) == (if word { 32 } else { 16 }) => 8,
-                6 if !word => 6,
-                7 if !word => 7,
-                _ => return false,
-            }
-        } else {
-            match (fun, f) {
-                (0, 0) => 0,
-                (32, 0) => 9,
-                (0, 1) => 1,
-                (0, 2) if !word => 2,
-                (0, 3) if !word => 3,
-                (0, 4) if !word => 4,
-                (0, 5) => 5,
-                (32, 5) => 8,
-                (0, 6) if !word => 6,
-                (0, 7) if !word => 7,
-                (1, 0) => 10,
-                _ => return false,
-            }
-        };
-        if i.rd == 0 {
-            return true;
+    // The second instruction overwrites the intermediate without a
+    // possible exception or slice boundary between the two instructions.
+    fn fuse(&mut self, a: Ins, b: Ins) -> bool {
+        if a.rd == 0 || a.rd != b.rd {
+            return false;
         }
+        let r = self.e.mapped(b.rd).unwrap_or(A);
         let e = &mut self.e;
-        let a = e.get(i.a, A);
-        let b = if is_imm { None } else { Some(e.get(i.b, C)) };
-        let mut r = mapped(i.rd).unwrap_or(A);
-        if b == Some(r) && r != a {
-            r = A
-        }
-        if matches!(op, 1 | 5 | 8)
-            && !is_imm
-            && let Some(b) = b
-        {
-            e.mov(C, b)
-        }
-        e.mov(r, a);
-        match op {
-            0 | 4 | 6 | 7 | 9 => {
-                if let Some(b) = b {
-                    e.rr(
-                        !word,
-                        match op {
-                            0 => 0x01,
-                            4 => 0x31,
-                            6 => 0x09,
-                            7 => 0x21,
-                            _ => 0x29,
-                        },
+        match (a.op, b.op) {
+            // The scaled index and base are both read before LEA writes
+            // the destination, including when it aliases the index.
+            (0x13, 0x33 | 0x3b)
+                if a.f == 1
+                    && a.imm <= 3
+                    && b.word >> 25 == 0
+                    && b.f == 0
+                    && (a.rd == b.a) != (a.rd == b.b) =>
+            {
+                let index = e.get(a.a, A);
+                let base = e.get(if a.rd == b.a { b.b } else { b.a }, C);
+                let word = b.op == 0x3b;
+                e.rex(!word, r, index, base);
+                e.b(0x8d);
+                e.sib(r, base, index, a.imm as u8, 0);
+                if word {
+                    e.rr(true, 0x63, r, r);
+                }
+            }
+            _ if a.rd != b.a => return false,
+            (0x13, 0x13) if a.f == 1 && a.imm == 32 && b.f == 5 && (1..32).contains(&b.imm) => {
+                let src = e.get(a.a, A);
+                e.rr(false, 0x89, r, src);
+                e.shift(true, r, 4, 32 - b.imm as u8);
+            }
+            (0x37, 0x13 | 0x1b) if b.f == 0 => {
+                let v = a.imm.wrapping_add(b.imm);
+                e.imm(r, if b.op == 0x1b { v as i32 as u64 } else { v });
+            }
+            (0x17, 0x13) if b.f == 0 => {
+                e.guest_pc(
+                    r,
+                    self.pc.wrapping_add(a.imm).wrapping_add(b.imm),
+                    self.relative,
+                );
+            }
+            (0x17, 0x67) if b.f == 0 && self.compressed => {
+                let target = self.pc.wrapping_add(a.imm).wrapping_add(b.imm) & !1;
+                let next = self.pc.wrapping_add((a.len + b.len) as u64);
+                e.guest_pc(r, next, self.relative);
+                e.put(b.rd, r);
+                self.done += 2;
+                self.tail(target);
+                self.terminated = true;
+                return true;
+            }
+            (0x13, 0x13)
+                if a.f == 1
+                    && b.f == 5
+                    && a.word >> 26 == 0
+                    && matches!(b.word >> 26, 0 | 16)
+                    && a.imm == b.imm & 63
+                    && matches!(a.imm, 32 | 48 | 56) =>
+            {
+                let src = e.get(a.a, A);
+                let signed = b.word >> 26 == 16;
+                if a.imm == 32 {
+                    if signed {
+                        e.rr(true, 0x63, src, r);
+                    } else {
+                        e.rr(false, 0x89, r, src);
+                    }
+                } else {
+                    if !signed && a.imm == 56 && (4..8).contains(&src) && r < 8 {
+                        e.b(0x40);
+                    }
+                    e.rr2(
+                        signed,
+                        0xb6 | (u8::from(signed) << 3) | u8::from(a.imm == 48),
                         r,
-                        b,
-                    )
-                } else {
-                    e.alu_i(
-                        !word,
-                        r,
-                        match op {
-                            0 => 0,
-                            4 => 6,
-                            6 => 1,
-                            _ => 4,
-                        },
-                        i.imm as i32,
-                    )
+                        src,
+                    );
                 }
             }
-            1 | 5 | 8 => {
-                let k = match op {
-                    1 => 4,
-                    5 => 5,
-                    _ => 7,
-                };
-                if is_imm {
-                    e.shift(!word, r, k, (i.imm & if word { 31 } else { 63 }) as u8)
-                } else {
-                    e.shift_cl(!word, r, k)
-                }
-            }
-            2 | 3 => {
-                if let Some(b) = b {
-                    e.rr(true, 0x39, r, b)
-                } else {
-                    e.alu_i(true, r, 7, i.imm as i32)
-                }
-                e.set(r, if op == 2 { 12 } else { 2 })
-            }
-            10 => e.rr2(!word, 0xaf, r, b.unwrap()),
-            _ => unreachable!(),
+            _ => return false,
         }
-        if word {
-            e.rex(true, r, 0, r);
-            e.b(0x63);
-            e.b(0xc0 | ((r & 7) << 3) | (r & 7));
-        }
-        e.put(i.rd, r);
+        e.put(b.rd, r);
+        self.pc = self.pc.wrapping_add((a.len + b.len) as u64);
+        self.done += 2;
         true
     }
     fn mul_div(&mut self, i: Ins) -> bool {
@@ -1309,21 +1701,20 @@ impl Compiler {
         e.put(i.rd, result);
         true
     }
-    // Produces checked host pointer in rax; rcx/rdx are scratch. No memory
-    // side effects until alignment, physical range and permission checks pass.
-    fn address(&mut self, base: u8, off: i64, n: u8, write: bool) {
+    fn effective_address(&mut self, base: u8, off: i32) {
         let r = self.e.get(base, A);
-        if r != A && off != 0 {
-            self.e.mem(true, &[0x8d], A, r, off as i32)
-        } else {
+        if off == 0 {
             self.e.mov(A, r);
-            self.e.alu_i(true, A, 0, off as i32);
+        } else {
+            self.e.mem(true, &[0x8d], A, r, off);
         }
+    }
+    // Produces checked host pointer in rax. Neither the bias nor RAM is
+    // consumed before alignment, physical range and permission checks pass.
+    fn address(&mut self, base: u8, off: i64, n: u8, write: bool) {
+        self.effective_address(base, off as i32);
         if !self.translated && n != 1 {
-            self.e.rex(true, 0, 0, A);
-            self.e.b(0xf7);
-            self.e.b(0xc0);
-            self.e.d((n - 1) as i32);
+            self.e.v.extend([0xa8, n - 1]); // test al,alignment mask
             self.check(5)
         }
         if !self.translated {
@@ -1338,142 +1729,78 @@ impl Compiler {
         }
     }
     fn translated_address(&mut self, n: u8, write: bool) {
-        // A slot is 16 bytes: take the index from bits 12..28 and
-        // scale it in one shift/mask pair using the low 32 address bits.
-        self.e.rr(false, 0x89, D, A);
-        self.e.shift(false, D, 5, 8);
-        self.e.alu_i(false, D, 4, ((TLB - 1) << 4) as i32);
-        self.e
-            .mem(true, &[0x03], D, CT, if write { WRITE } else { READ });
-        self.e.mov(C, A);
-        self.e.alu_i(true, C, 4, (!4095i32) | (n as i32 - 1));
-        self.e.mem(true, &[0x3b], C, D, 0);
+        let bias = self.translated_bias(A, n, write);
+        self.e.indexed(true, &[0x03], A, TLB_BASE, D, bias);
+    }
+    // Check the full tag and alignment before consuming either RAM bias.
+    fn translated_bias(&mut self, va: u8, n: u8, write: bool) -> i32 {
+        // Scale the VPN to a byte offset while dropping the page offset.
+        const SHIFT: u8 = size_of::<Slot>().trailing_zeros() as u8;
+        let offset = if write { size_of::<Page>() as i32 } else { 0 };
+        // The mask also removes the rotated low bits, so RORX can do
+        // the shift into a different register without a preceding copy.
+        if std::is_x86_feature_detected!("bmi2") {
+            self.e.v.extend([
+                0xc4,
+                0xe3 ^ ((va & 8) << 2),
+                0x7b,
+                0xf0,
+                0xc0 | D << 3 | (va & 7),
+                12 - SHIFT,
+            ]);
+        } else {
+            self.e.rr(false, 0x89, D, va);
+            self.e.shift(false, D, 5, 12 - SHIFT);
+        }
+        self.e.alu_i(false, D, 4, ((TLB - 1) << SHIFT) as i32);
+        self.e.mov(C, va);
+        // Only page-offset bits change. Preserve the full virtual tag
+        // and the low alignment bits with a 16-bit mask.
+        self.e.v.extend([0x66, 0x81, 0xe1, n - 1, 0xf0]);
+        self.e.indexed(true, &[0x3b], C, TLB_BASE, D, offset);
         self.check(5);
-        self.e.mem(true, &[0x03], A, D, 8);
+        offset + std::mem::offset_of!(Page, bias) as i32
+    }
+    fn ordinary_memory(i: Ins) -> bool {
+        matches!((i.op, i.f), (3, 0..=6) | (0x23, 0..=3))
     }
     fn memory(&mut self, i: Ins) -> bool {
-        let fp = matches!(i.op, 7 | 0x27);
-        let write = matches!(i.op, 0x23 | 0x27);
+        let write = i.op == 0x23;
         let f = i.f;
-        if fp || if write { f > 3 } else { f > 6 } {
+        if !Self::ordinary_memory(i) {
             return false;
         }
         let n = 1 << (f & 3);
-        if let Some(done) = self.loop_memory(i, n, write, f) {
-            return done;
+        if self.loop_memory(i) {
+            return true;
         }
-        let key = (i.a, i.imm, n);
-        if write && self.checked == Some(key) {
-            self.e.mov(A, D)
+        if self.translated {
+            let mut va = self.e.get(i.a, A);
+            if i.imm != 0 {
+                self.e.mem(true, &[0x8d], A, va, i.imm as i32);
+                va = A;
+            }
+            let bias = self.translated_bias(va, n, write);
+            // The bias load is independent of the tag comparison. Let the
+            // host address generator add it to the VA in the load/store.
+            self.e.indexed(true, &[0x8b], D, TLB_BASE, D, bias);
+            self.e.memory_value(i, D, Some(va), 0);
         } else {
-            self.address(i.a, i.imm as i64, n, write || self.reuse_load);
+            self.address(i.a, i.imm as i64, n, write);
+            self.e.memory_value(i, A, None, 0);
         }
-        self.checked = None;
-        if !write && self.reuse_load {
-            self.e.mov(D, A);
-            self.checked = Some(key);
+        if write {
+            self.cancel_reservation();
         }
-        self.memory_value(i, 0, true);
         true
     }
-    fn memory_value(&mut self, i: Ins, displacement: i32, cancel_reservation: bool) {
-        let write = i.op == 0x23;
-        let f = i.f;
-        let n = 1 << (f & 3);
-        let e = &mut self.e;
-        if write {
-            let r = e.get(i.b, C);
-            if n == 2 {
-                e.b(0x66)
-            }
-            if n == 1 && (4..8).contains(&r) {
-                e.b(0x40)
-            }
-            e.mem(
-                n == 8,
-                &[if n == 1 { 0x88 } else { 0x89 }],
-                r,
-                A,
-                displacement,
-            );
-            if cancel_reservation {
-                e.rr(false, 0x31, C, C);
-                e.save(CT, RSZ, C);
-            }
-        } else {
-            let r = mapped(i.rd).unwrap_or(C);
-            if n == 4 && f == 2 {
-                e.mem(true, &[0x63], r, A, displacement)
-            } else if n <= 2 {
-                e.mem(
-                    f < 4,
-                    &[
-                        0x0f,
-                        match (n, f < 4) {
-                            (1, true) => 0xbe,
-                            (2, true) => 0xbf,
-                            (1, false) => 0xb6,
-                            _ => 0xb7,
-                        },
-                    ],
-                    r,
-                    A,
-                    displacement,
-                )
-            } else {
-                e.mem(n == 8, &[0x8b], r, A, displacement)
-            }
-            e.put(i.rd, r)
+    // Within a straight-line block only LR can create a new reservation.
+    fn cancel_reservation(&mut self) {
+        if !self.reservation_cleared {
+            self.e.mem(true, &[0xc7], 0, CT, RSZ);
+            self.e.d(0);
+            self.reservation_cleared = true;
         }
-    }
-    // Nearby ordinary accesses with an unchanged base share one proven RAM
-    // mapping. A failed guard exits at the *first* instruction, before any
-    // effect: the normal path retains precise faults and MMIO semantics.
-    fn memory_run(&mut self, ops: &[Ins]) -> usize {
-        let first = ops[0];
-        if self.terminated || !matches!(first.op, 3 | 0x23) {
-            return 0;
-        }
-        let store = first.op == 0x23;
-        let n: u8 = 1 << (first.f & 3);
-        let mut low = first.imm as i32;
-        let mut high = low;
-        let count = ops
-            .iter()
-            .take_while(|i| {
-                let off = i.imm as i32;
-                if i.op != first.op
-                    || i.a != first.a
-                    || i.f != first.f
-                    || off.wrapping_sub(first.imm as i32) & (n as i32 - 1) != 0
-                    || !store && (i.rd == first.a && first.a != 0 || i.f > 6)
-                    || store && i.f > 3
-                {
-                    return false;
-                }
-                low = low.min(off);
-                high = high.max(off);
-                true
-            })
-            .count();
-        if count < 2 || high - low + n as i32 > 4096 {
-            return 0;
-        }
-        self.checked = None;
-        self.reuse_load = false;
-        // Validate the complete range against the guest virtual page boundary.
-        let r = self.e.get(first.a, C);
-        self.e.mem(false, &[0x8d], C, r, low);
-        self.e.alu_i(false, C, 4, 4095);
-        self.e.alu_i(false, C, 7, 4096 - (high - low) - n as i32);
-        self.check(7);
-        self.address(first.a, low as i64, n, store);
-        for (index, &i) in ops[..count].iter().enumerate() {
-            self.memory_value(i, i.imm as i32 - low, index == 0);
-            self.pc = self.pc.wrapping_add(i.len as u64);
-            self.done += 1;
-        }
-        count
     }
     fn atomic(&mut self, i: Ins) -> bool {
         let op = i.word >> 27;
@@ -1508,6 +1835,16 @@ impl Compiler {
             );
             e.rr(true, 0x01, D, C);
         };
+        // With no live LR a plain SC must fail, independently of DMA.
+        // Check the address first, but don't acquire the shared RAM gate
+        // or touch the bus monitor when there is no reservation to test.
+        let empty = if sc && i.word & (3 << 25) == 0 {
+            e.mem(true, &[0x83], 7, CT, RSZ);
+            e.b(0);
+            Some(e.j(Some(4)))
+        } else {
+            None
+        };
         let skip = maybe(e);
         locate_gate(e);
         let again = e.v.len();
@@ -1527,6 +1864,7 @@ impl Compiler {
             e.mem(false, &[0x89], C, D, 0);
             e.here(no);
         };
+        self.reservation_cleared = !lr;
         if lr {
             e.mov(D, A);
             e.mem(true, &[0x2b], D, CT, BIAS);
@@ -1578,6 +1916,18 @@ impl Compiler {
             e.save(D, TAG, C);
             e.here(no);
             release(e);
+            if let Some(at) = empty {
+                if i.rd == 0 {
+                    e.here(at);
+                } else {
+                    let end = e.j(None);
+                    e.here(at);
+                    let r = e.mapped(i.rd).unwrap_or(A);
+                    e.imm(r, 1);
+                    e.put(i.rd, r);
+                    e.here(end);
+                }
+            }
             return true;
         }
         e.mem(true, &[if n == 4 { 0x63 } else { 0x8b }], C, A, 0);
@@ -1612,28 +1962,124 @@ impl Compiler {
         release(e);
         true
     }
-    // Moderate finite operands cannot overflow, underflow or produce NaN
-    // in these arithmetic operations. All exceptional ranges, non-native
-    // rounding modes and conversions retain the exact integer FP implementation.
-    fn fp_operand(&mut self, g: u8, xmm: u8, double: bool) {
-        self.e.load(C, D, g as i32 * 8);
-        if !double {
-            self.e.mov(A, C);
-            self.e.shift(true, A, 5, 32);
-            self.e.alu_i(false, A, 7, -1);
-            self.check(5)
+    // No instruction in this block can disable FS or change frm. A successful
+    // guard therefore covers all later operations in this straight-line block.
+    fn enable_fp(&mut self) {
+        if !self.fp_enabled {
+            self.e.mem(false, &[0x83], 7, CT, ROUND);
+            self.e.b(255); // cmp dword [round], -1 (FS=Off)
+            self.check(4);
+            self.fp_enabled = true;
         }
-        self.e.mov(A, C);
-        self.e.shift(true, A, 5, if double { 52 } else { 23 });
-        let bias = if double { 1023 } else { 127 };
-        let radius = bias / 4;
-        self.e.alu_i(false, A, 4, if double { 2047 } else { 255 });
-        self.e.alu_i(false, A, 5, bias - radius);
-        self.e.alu_i(false, A, 7, radius * 2 + 1);
-        self.check(3);
-        self.e.b(0x66);
-        self.e.rex(double, xmm, 0, C);
-        self.e.v.extend([0x0f, 0x6e, 0xc0 | (xmm << 3) | C]);
+    }
+    // XMM0..2 are arithmetic temporaries. XMM0..7 may also carry
+    // integer memory spans. Ordinary blocks write through to the hart.
+    // Guarded loops have no spans and spill on each precise exit instead.
+    fn live_double(&self, g: u8) -> Option<u8> {
+        if let Some(p) = &self.fast_loop {
+            return Some(p.xmm(g));
+        }
+        let slot = g & 7;
+        (self.doubles[slot as usize] == Some(g)).then_some(8 + slot)
+    }
+    fn bind_double(&mut self, g: u8) -> u8 {
+        if let Some(p) = &self.fast_loop {
+            return p.xmm(g);
+        }
+        let slot = g as usize & 7;
+        self.doubles[slot] = Some(g);
+        8 + slot as u8
+    }
+    fn fp_memory(&mut self, i: Ins) {
+        self.enable_fp();
+        let store = i.op == 0x27;
+        let double = i.f == 3;
+        let address = if let Some(bias) = self.loop_bias() {
+            Some((bias, self.e.get(i.a, A)))
+        } else {
+            self.address(i.a, i.imm as i64, 1 << i.f, store);
+            None
+        };
+        let access = |e: &mut E, w, op: &[u8], r| {
+            if let Some((base, index)) = address {
+                e.indexed(w, op, r, base, index, i.imm as i32);
+            } else {
+                e.mem(w, op, r, A, 0);
+            }
+        };
+        if store {
+            if double && let Some(r) = self.live_double(i.b) {
+                self.e.b(0xf2);
+                access(&mut self.e, false, &[0x0f, 0x11], r);
+            } else {
+                self.e.load(D, CT, FP);
+                self.e.load(C, D, i.b as i32 * 8);
+                access(&mut self.e, double, &[0x89], C);
+            }
+            self.cancel_reservation();
+        } else if double {
+            let r = self.bind_double(i.rd);
+            self.e.b(0xf2);
+            access(&mut self.e, false, &[0x0f, 0x10], r);
+            if self.fast_loop.is_none() {
+                self.e.load(D, CT, FP);
+                self.e.b(0xf2);
+                self.e.mem(false, &[0x0f, 0x11], r, D, i.rd as i32 * 8);
+            }
+            self.dirty_fp();
+        } else {
+            self.e.load(D, CT, FP);
+            access(&mut self.e, false, &[0x8b], C);
+            self.put_fp(i.rd, false);
+        }
+    }
+    fn put_fp(&mut self, rd: u8, double: bool) {
+        self.doubles[rd as usize & 7] = None;
+        if !double {
+            // NaN-box the low word, including raw loads and FMV.W.X.
+            self.e.imm(A, 0xffff_ffff_0000_0000);
+            self.e.rr(true, 0x09, C, A);
+        }
+        self.e.save(D, rd as i32 * 8, C);
+        self.dirty_fp();
+    }
+    fn check_round(&mut self, rm: u8) {
+        if self.fp_round != Some(rm) {
+            self.e.mem(false, &[0x83], 7, CT, ROUND);
+            self.e.b(if rm == 7 { 3 } else { rm });
+            self.check(if rm == 7 { 7 } else { 5 });
+            // Integer-only chains leave the host FP environment untouched,
+            // even when the guest has enabled FS.
+            if self.fp_round.is_none() {
+                let e = &mut self.e;
+                e.mem(false, &[0x83], 7, CT, FP_ACTIVE);
+                e.b(0);
+                let active = e.j(Some(5));
+                e.mem(false, &[0x0f, 0xae], 3, CT, SAVED);
+                e.mem(false, &[0x0f, 0xae], 2, CT, MXCSR);
+                e.mem(false, &[0xff], 0, CT, FP_ACTIVE);
+                e.here(active);
+            }
+            self.fp_round = Some(rm);
+            self.fp_enabled = true;
+        }
+    }
+    // Double operands are unboxed. Arithmetic runs with all exceptions
+    // masked and gradual underflow enabled. Singles additionally need
+    // NaN-box validation before an instruction may consume them.
+    fn fp_operand(&mut self, g: u8, xmm: u8, double: bool) {
+        if double && let Some(r) = self.live_double(g) {
+            self.e.b(0x66);
+            self.e.rr2(false, 0x28, xmm, r);
+            return;
+        }
+        if !double {
+            self.e.mem(false, &[0x83], 7, D, g as i32 * 8 + 4);
+            self.e.b(255);
+            self.check(5);
+        }
+        self.e.b(if double { 0xf2 } else { 0xf3 });
+        self.e.mem(false, &[0x0f, 0x10], xmm, D, g as i32 * 8);
     }
     fn dirty_fp(&mut self) {
         if !self.fp_written {
@@ -1646,9 +2092,6 @@ impl Compiler {
         }
     }
     fn floating(&mut self, i: Ins) -> bool {
-        if i.f != 7 && i.f > 3 {
-            return false;
-        }
         let w = i.word;
         let double = (w >> 25) & 3 == 1;
         if (w >> 25) & 3 > 1 {
@@ -1656,151 +2099,181 @@ impl Compiler {
         }
         let fma = i.op != 0x53;
         let fun = w >> 27;
-        if fma && !self.fma || !fma && !matches!(fun, 0..=3) {
+        if !fma {
+            match fun {
+                28 if i.b == 0 && i.f == 0 => {
+                    self.enable_fp();
+                    self.e.load(D, CT, FP);
+                    self.e.mem(
+                        true,
+                        &[if double { 0x8b } else { 0x63 }],
+                        C,
+                        D,
+                        i.a as i32 * 8,
+                    );
+                    self.e.put(i.rd, C);
+                    return true;
+                }
+                30 if i.b == 0 && i.f == 0 => {
+                    self.enable_fp();
+                    self.e.load(D, CT, FP);
+                    let r = self.e.get(i.a, C);
+                    self.e.mov(C, r);
+                    self.put_fp(i.rd, double);
+                    return true;
+                }
+                4 if double && i.a == i.b && i.f <= 2 => {
+                    self.enable_fp();
+                    self.e.load(D, CT, FP);
+                    self.e.load(C, D, i.a as i32 * 8);
+                    if i.f != 0 {
+                        // FNEG.D / FABS.D toggle / clear just the sign bit.
+                        self.e
+                            .v
+                            .extend([0x48, 0x0f, 0xba, if i.f == 1 { 0xf9 } else { 0xf1 }, 63]);
+                    }
+                    self.put_fp(i.rd, true);
+                    return true;
+                }
+                20 if double && i.f <= 2 => {
+                    // Only execute UCOMISD under the masked guest MXCSR.
+                    self.check_round(7);
+                    let e = &mut self.e;
+                    e.load(D, CT, FP);
+                    e.b(0xf2);
+                    e.mem(false, &[0x0f, 0x10], 0, D, i.b as i32 * 8);
+                    e.b(0x66);
+                    e.mem(false, &[0x0f, 0x2e], 0, D, i.a as i32 * 8);
+                    self.check(10); // unordered: let the guest handle NV
+                    self.e.set(C, [3, 7, 4][i.f as usize]);
+                    self.e.put(i.rd, C);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if (i.f != 7 && i.f > 3) || fma && !self.fma || !fma && !matches!(fun, 0..=3) {
             return false;
         }
-        // The rounding mode also encodes FS=Off. Integer code and direct
-        // chains do not need separate copies for every floating-point setting.
-        self.e.mem(false, &[0x8b], A, CT, ROUND);
-        self.e
-            .alu_i(false, A, 7, if i.f == 7 { 3 } else { i.f as i32 });
-        self.check(if i.f == 7 { 7 } else { 5 });
-        self.e.load(D, CT, FP);
+        self.check_round(i.f);
+        if self.fast_loop.is_none() {
+            self.e.load(D, CT, FP);
+        }
         self.fp_operand(i.a, 0, double);
-        self.fp_operand(i.b, 1, double);
+        let mut input = |g, tmp| {
+            if double && let Some(r) = self.live_double(g) {
+                r
+            } else {
+                self.fp_operand(g, tmp, double);
+                tmp
+            }
+        };
+        let b = input(i.b, 1);
         if fma {
-            self.fp_operand((w >> 27) as u8, 2, double);
+            let addend = input((w >> 27) as u8, 2);
             let code = match i.op {
                 0x43 => 0xa9,
                 0x47 => 0xab,
-                0x4b => 0xaf,
-                0x4f => 0xad,
+                0x4b => 0xad,
+                0x4f => 0xaf,
                 _ => unreachable!(),
             };
-            self.e
-                .v
-                .extend([0xc4, 0xe2, if double { 0xf1 } else { 0x71 }, code, 0xc2]);
-        } else {
             self.e.v.extend([
-                if double { 0xf2 } else { 0xf3 },
-                0x0f,
+                0xc4,
+                0xe2 ^ ((addend & 8) << 2),
+                ((double as u8) << 7) | ((!b & 15) << 3) | 1,
+                code,
+                0xc0 | (addend & 7),
+            ]);
+        } else {
+            self.e.b(if double { 0xf2 } else { 0xf3 });
+            self.e.rr2(
+                false,
                 match fun {
                     0 => 0x58,
                     1 => 0x5c,
                     2 => 0x59,
                     _ => 0x5e,
                 },
-                0xc1,
-            ]);
+                0,
+                b,
+            );
         }
+        // Unordered results need RISC-V canonical NaNs and the guest
+        // invalid-operation rules (including infinity * zero + qNaN).
+        // A NaN-producing operation raises none of DZ, OF, UF or NX.
         if double {
             self.e.b(0x66);
-            self.e.rex(true, 0, 0, C);
-            self.e.v.extend([0x0f, 0x7e, 0xc0 | C]);
+        }
+        self.e.v.extend([0x0f, 0x2e, 0xc0]);
+        self.check(10);
+        if double {
+            let value = self.bind_double(i.rd);
+            self.e.b(0x66);
+            self.e.rr2(false, 0x28, value, 0);
+            if self.fast_loop.is_none() {
+                self.e.b(0xf2);
+                self.e.mem(false, &[0x0f, 0x11], 0, D, i.rd as i32 * 8);
+            }
+            self.dirty_fp();
         } else {
             self.e.v.extend([0x66, 0x0f, 0x7e, 0xc0 | C]);
-            self.e.imm(A, 0xffff_ffff_0000_0000);
-            self.e.rr(true, 0x09, C, A);
+            self.put_fp(i.rd, false);
         }
-        self.e.save(D, i.rd as i32 * 8, C);
-        self.dirty_fp();
         true
     }
     fn status(&mut self, i: Ins) -> bool {
-        // SSTATUS is an alias, not a second CSR. Only the common interrupt-
-        // enable and supervisor user-memory access operations have native paths.
-        let writes = i.a != 0;
-        if !matches!(i.f, 2 | 3 | 6 | 7) || (i.f >= 6 && writes && i.a != 2) {
+        if !matches!(i.f, 1 | 2 | 3 | 5 | 6 | 7) {
             return false;
         }
-        let e = &mut self.e;
-        e.mem(false, &[0x83], 7, CT, ALLOWED_STATUS);
-        e.b(0);
-        self.check(4);
-        if i.rd != 0 {
-            self.e.mem(false, &[0x83], 7, CT, DIRTY);
-            self.e.b(0);
-            self.check(5); // Reconcile accrued FP state before observing SD.
-        }
-        // SUM affects data accesses to user pages, not supervisor instruction
-        // fetch. Select a previously checked permission bank in-place. The two
-        // banks share no data translations and are both invalidated by a fence.
-        let mut selected = None;
-        if writes && i.f < 4 {
-            let v = self.e.get(i.a, A);
-            self.e.mov(A, v);
-            self.e.alu_i(true, A, 7, 1 << 18);
-            let normal = self.e.j(Some(5));
-            self.e.mem(false, &[0x83], 7, CT, CAN_SUM);
-            self.e.b(0);
-            self.check(4);
-            self.e.load(D, CT, STATUS_PTR);
-            if i.rd != 0 {
-                self.e.load(C, D, 0);
-            }
-            let set = i.f == 2;
-            self.e.mem(true, &[0x81], if set { 1 } else { 4 }, D, 0);
-            self.e.d(if set { 1 << 18 } else { !(1 << 18) });
-            let bank = VIEWS + if set { 16 } else { 0 };
-            self.e.load(A, CT, bank);
-            self.e.save(CT, READ, A);
-            self.e.load(A, CT, bank + 8);
-            self.e.save(CT, WRITE, A);
-            selected = Some(self.e.j(None));
-            self.e.here(normal);
-        }
-        if writes && i.f < 4 {
-            let val = self.e.get(i.a, A);
-            self.e.mov(A, val);
-            self.e.rex(true, 0, 0, A);
-            self.e.b(0xf7);
-            self.e.b(0xc0);
-            self.e.d(!2i32);
-            self.check(5);
-        }
-        let e = &mut self.e;
-        e.load(D, CT, STATUS_PTR);
-        if i.rd != 0 {
-            e.load(C, D, 0);
-        }
+        let writes = i.f & 3 == 1 || i.a != 0;
         if writes {
-            if i.f >= 6 {
-                e.mem(true, &[0x83], if i.f == 6 { 1 } else { 4 }, D, 0);
-                e.b(if i.f == 6 { 2 } else { !2u8 });
-            } else if i.f == 2 {
-                e.mem(true, &[0x09], A, D, 0);
+            if i.f >= 4 {
+                self.e.imm(A, i.a as u64);
             } else {
-                e.rex(true, 0, 0, A);
-                e.v.extend([0xf7, 0xd0]);
-                e.mem(true, &[0x21], A, D, 0);
+                let v = self.e.get(i.a, A);
+                self.e.mov(A, v);
             }
-        }
-        if let Some(j) = selected {
-            e.here(j);
-        }
-        if i.rd != 0 {
-            e.mov(A, C);
-            e.alu_i(true, A, 4, 3 << 13);
-            e.alu_i(true, A, 7, 3 << 13);
-            e.set(A, 4);
-            e.shift(true, A, 4, 63);
-            e.imm(D, super::system::SUPMASK | (3 << 32));
-            e.rr(true, 0x21, C, D);
-            e.rr(true, 0x09, C, A);
-            e.put(i.rd, C);
-        }
-        if writes {
-            // An explicit interrupt-enable CSR write requires evaluation
-            // before the next guest instruction, including newly arrived IRQs.
-            e.call_context(IRQ);
-            e.rr(true, 0x85, A, A);
+            self.e.update_status(i.f & 3);
+            self.e.alu_i(true, A, 7, -1);
+            self.check(4);
+            let e = &mut self.e;
+            e.load(TLB_BASE, CT, PAGES);
+            if i.rd != 0 {
+                e.mov(C, A);
+                e.alu_i(true, C, 4, -2);
+                e.put(i.rd, C);
+            }
+            e.v.extend([0xa8, 1]); // test al, 1
             let quiet = e.j(Some(4));
             e.finish(self.done + 1);
             e.imm(A, 2);
             e.save(CT, WHY, A);
             e.guest_pc(A, self.pc.wrapping_add(i.len as u64), self.relative);
-            self.exits.push(e.j(None));
+            e.leave_region();
+            self.fixups.push((e.j(None), Target::Exit));
             e.here(quiet);
+        } else {
+            self.e.mem(false, &[0x83], 7, CT, ALLOWED_STATUS);
+            self.e.b(0);
+            self.check(4);
+            if i.rd != 0 {
+                self.e.mem(false, &[0x83], 7, CT, DIRTY);
+                self.e.b(0);
+                self.check(5);
+                let e = &mut self.e;
+                e.load(D, CT, CSRS);
+                e.load(C, D, 0x300 * 8);
+                e.mov(A, C);
+                e.alu_i(true, A, 4, 3 << 13);
+                e.alu_i(true, A, 7, 3 << 13);
+                e.set(A, 4);
+                e.shift(true, A, 4, 63);
+                e.imm(D, super::system::SUPMASK | (3 << 32));
+                e.rr(true, 0x21, C, D);
+                e.rr(true, 0x09, C, A);
+                e.put(i.rd, C);
+            }
         }
         true
     }
@@ -1811,15 +2284,19 @@ impl Compiler {
         }
         let next = self.pc.wrapping_add(i.len as u64);
         let target = self.pc.wrapping_add(i.imm);
-        if let Some((base, _, _)) = self.checked
-            && (matches!(i.op, 0x33 | 0x3b) && i.word >> 25 == 1 && i.f != 0
-                || !matches!(i.op, 0x13 | 0x1b | 0x33 | 0x3b | 0x23)
-                || i.op != 0x23 && base == i.rd)
-        {
-            self.checked = None;
-        }
         let e = &mut self.e;
         match i.op {
+            // These instructions occupy an isolated block. Pass the
+            // validated opcode to the hart, which handles privilege and
+            // accounting. Do not decrement the native budget for it.
+            0x73 if matches!(i.word, 0x73 | 0x10200073) => {
+                e.imm(D, i.word as u64);
+                e.save(CT, WHY, D);
+                e.guest_pc(A, self.pc, self.relative);
+                e.leave_region();
+                self.fixups.push((e.j(None), Target::Exit));
+                self.terminated = true;
+            }
             // x86 already orders loads and ordered stores. A guest write-to-read
             // fence must also drain the host store buffer; FENCE.I stays separate.
             0x0f if i.f == 0 => {
@@ -1835,8 +2312,8 @@ impl Compiler {
                 self.check(4);
                 let e = &mut self.e;
                 let csr = (i.word >> 20) as i32;
-                let off = (csr - 0x300) * 8;
-                e.load(D, CT, STATUS_PTR);
+                let off = csr * 8;
+                e.load(D, CT, CSRS);
                 if i.rd != 0 {
                     e.load(C, D, off);
                 }
@@ -1880,7 +2357,7 @@ impl Compiler {
                 }
             }
             0x37 | 0x17 => {
-                let r = mapped(i.rd).unwrap_or(A);
+                let r = e.mapped(i.rd).unwrap_or(A);
                 if i.rd != 0 {
                     if i.op == 0x37 {
                         e.imm(r, i.imm);
@@ -1902,6 +2379,7 @@ impl Compiler {
                     return false;
                 }
             }
+            7 | 0x27 if matches!(i.f, 2 | 3) => self.fp_memory(i),
             0x43 | 0x47 | 0x4b | 0x4f | 0x53 => {
                 if !self.floating(i) {
                     self.slow();
@@ -1925,23 +2403,7 @@ impl Compiler {
                     self.slow();
                     return false;
                 }
-                let a = e.get(i.a, C);
-                let b = e.get(i.b, D);
-                e.rr(true, 0x39, a, b);
-                let not_taken = e.j(Some(match i.f {
-                    0 => 5,
-                    1 => 4,
-                    4 => 13,
-                    5 => 12,
-                    6 => 3,
-                    7 => 2,
-                    _ => unreachable!(),
-                }));
-                self.done += 1;
-                self.tail(target);
-                self.e.here(not_taken);
-                self.tail(next);
-                self.terminated = true;
+                self.branch(i, target, next);
                 return false;
             }
             0x6f => {
@@ -1968,7 +2430,11 @@ impl Compiler {
                     e.put(i.rd, C)
                 }
                 self.done += 1;
-                self.dynamic();
+                self.dynamic(if i.rd == 0 && matches!(i.a, 1 | 5) {
+                    Dispatch::Return
+                } else {
+                    Dispatch::Indirect
+                });
                 self.terminated = true;
                 return false;
             }

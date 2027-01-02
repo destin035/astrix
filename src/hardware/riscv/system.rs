@@ -7,29 +7,34 @@ pub(super) const SUPMASK: u64 = (1 << 1) | (1 << 5) | (1 << 8) | (3 << 13) | (1 
 const MMASK: u64 =
     SUPMASK | (1 << 3) | (1 << 7) | (3 << 11) | (1 << 17) | (1 << 20) | (1 << 21) | (1 << 22);
 const INTS: u64 = 0xaaa;
+pub(super) fn sstatus(s: u64) -> u64 {
+    let sd = u64::from((s >> 13) & 3 == 3) << 63;
+    (s & (SUPMASK | (3 << 32))) | sd
+}
+pub(super) fn interrupt_mask(csrs: &[u64; 4096], mode: u8) -> u64 {
+    let s = csrs[0x300];
+    let del = csrs[0x303];
+    let mask = csrs[0x304];
+    (if mode < 3 || s & 8 != 0 {
+        mask & !del
+    } else {
+        0
+    }) | (if mode < 1 || mode == 1 && s & 2 != 0 {
+        mask & del
+    } else {
+        0
+    })
+}
 impl Hart {
     pub fn pending(&self) -> u64 {
         self.devices | self.csrs[0x344]
-    }
-    pub(super) fn interrupt_mask(&self, s: u64) -> u64 {
-        let del = self.csrs[0x303];
-        let mask = self.csrs[0x304];
-        (if self.mode < 3 || s & 8 != 0 {
-            mask & !del
-        } else {
-            0
-        }) | (if self.mode < 1 || self.mode == 1 && s & 2 != 0 {
-            mask & del
-        } else {
-            0
-        })
     }
     pub fn service_interrupt(&mut self) -> bool {
         let pend = self.pending() & self.csrs[0x304];
         if pend == 0 {
             return false;
         }
-        let enabled = pend & self.interrupt_mask(self.csrs[0x300]);
+        let enabled = pend & interrupt_mask(&self.csrs, self.mode);
         for c in [11, 3, 7, 9, 1, 5] {
             if enabled & (1 << c) != 0 {
                 self.trap(c, 0, true);
@@ -43,6 +48,16 @@ impl Hart {
             self.mode = mode;
             self.context_changed()
         }
+    }
+    pub(super) fn sret(&mut self) -> Option<u64> {
+        let s = self.csrs[0x300];
+        if self.mode < 1 || self.mode != 3 && s & (1 << 22) != 0 {
+            return None;
+        }
+        self.csrs[0x300] = (s & !(2 | 32 | 256 | (1 << 17))) | 32 | ((s >> 4) & 2);
+        self.switch(((s >> 8) & 1) as u8);
+        self.context_changed();
+        Some(self.csrs[0x141])
     }
     pub fn trap(&mut self, code: u64, value: u64, irq: bool) {
         let del = if irq { 0x303 } else { 0x302 };
@@ -181,7 +196,7 @@ impl Hart {
             0x309 => self.csrs[0x344] & 0x222,
             0xfb0 | 0xdb0 => {
                 let delegated = self.csrs[0x303];
-                let enabled = self.pending()
+                let enabled = (b.sample_interrupts() | self.csrs[0x344])
                     & self.csrs[0x304]
                     & if n == 0xdb0 { delegated } else { !delegated };
                 [11u64, 3, 7, 9, 1, 5]
@@ -189,12 +204,12 @@ impl Hart {
                     .find(|c| enabled & (1 << c) != 0)
                     .map_or(0, |c| c << 16 | 1)
             }
-            0x100 => (s & (SUPMASK | (3 << 32))) | sd,
+            0x100 => sstatus(s),
             0x300 => s | sd,
             0x301 => self.isa.misa(),
             0x104 => self.csrs[0x304] & self.csrs[0x303],
-            0x144 => self.pending() & self.csrs[0x303],
-            0x344 => self.pending(),
+            0x144 => (b.sample_interrupts() | self.csrs[0x344]) & self.csrs[0x303],
+            0x344 => b.sample_interrupts() | self.csrs[0x344],
             0xf11..=0xf15 | 0x10a | 0x30a => 0,
             0x302..=0x306 | 0x320 | 0x340..=0x343 | 0x105 | 0x106 | 0x140..=0x143 | 0x180 => {
                 self.csrs[n]
@@ -358,13 +373,10 @@ impl Hart {
                 self.interrupt_check = true;
                 Ok(self.csrs[0x341])
             }
-            0x10200073 if self.mode >= 1 && (self.mode == 3 || s & (1 << 22) == 0) => {
-                let mode = ((s >> 8) & 1) as u8;
-                self.csrs[0x300] = (s & !(2 | 32 | 256 | (1 << 17))) | 32 | ((s >> 4) & 2);
-                self.switch(mode);
-                self.context_changed();
+            0x10200073 => {
+                let pc = self.sret().ok_or(bad)?;
                 self.interrupt_check = true;
-                Ok(self.csrs[0x141])
+                Ok(pc)
             }
             0x10500073 if self.mode >= 1 && (self.mode == 3 || s & (1 << 21) == 0) => {
                 self.wait = true;

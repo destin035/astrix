@@ -45,7 +45,6 @@ impl IoWorker {
 struct Active {
     group: Arc<Group>,
     due: [Option<Instant>; WIDTH],
-    last: Instant,
     again: u64,
     timers: u64,
     epoch: u64,
@@ -157,13 +156,7 @@ impl Group {
 impl IoWorker {
     fn run(&self) {
         precise_timers();
-        let grace = Duration::from_micros(450);
-        // A runnable CPU or an overslept host timer must not stretch the
-        // emulated transfer clock. Coarse sleep first, spin only in the short
-        // tail preceding an actual deadline; never service an early interrupt.
-        let precision = Duration::from_micros(64);
         let mut active = Vec::<Active>::new();
-        let mut last = Instant::now();
         self.idle.store(false, SeqCst);
         loop {
             if self.ingress.load(Acquire) {
@@ -171,7 +164,6 @@ impl IoWorker {
                 active.extend(m.groups.drain(..).map(|group| Active {
                     group,
                     due: [None; WIDTH],
-                    last: Instant::now(),
                     again: 0,
                     timers: 0,
                     epoch: 0,
@@ -213,10 +205,6 @@ impl IoWorker {
                         bits |= 1 << slot;
                     }
                 }
-                if bits != 0 {
-                    last = now;
-                    x.last = now;
-                }
                 while bits != 0 {
                     let slot = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
@@ -250,7 +238,7 @@ impl IoWorker {
                     earliest = Some(earliest.map_or(t, |e: Instant| e.min(t)));
                 }
                 runnable |= x.again != 0;
-                if x.again == 0 && x.timers == 0 && now.saturating_duration_since(x.last) >= grace {
+                if x.again == 0 && x.timers == 0 {
                     let g = active.swap_remove(i).group;
                     g.admitted.store(false, SeqCst);
                     if g.ready.load(SeqCst) != 0 {
@@ -260,12 +248,7 @@ impl IoWorker {
                     i += 1
                 }
             }
-            if runnable || (!active.is_empty() && now.saturating_duration_since(last) < grace) {
-                std::hint::spin_loop();
-                continue;
-            }
-            if earliest.is_some_and(|t| t.saturating_duration_since(now) <= precision) {
-                std::hint::spin_loop();
+            if runnable {
                 continue;
             }
             // Publish the parked state before checking ready bits. unpark()
@@ -274,9 +257,7 @@ impl IoWorker {
             self.idle.store(true, SeqCst);
             if !self.ingress.load(SeqCst) && !active.iter().any(|x| x.group.ready.load(SeqCst) != 0)
             {
-                let until = earliest.map_or(now + Duration::from_secs(2), |t| {
-                    t.checked_sub(precision).unwrap_or(t)
-                });
+                let until = earliest.unwrap_or(now + Duration::from_secs(2));
                 thread::park_timeout(until.saturating_duration_since(Instant::now()));
                 if active.is_empty() && Instant::now() >= until {
                     let mut m = self.inbox.lock().unwrap();

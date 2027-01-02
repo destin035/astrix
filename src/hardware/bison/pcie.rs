@@ -420,13 +420,15 @@ impl Endpoint {
         drop(s);
         self.front.events.notify();
     }
-    fn post(&mut self, w: Write) {
+    fn post(&mut self, w: Write, notify: bool) {
         if self.posted.send(w).is_err() {
             let mut s = self.front.state.lock().unwrap();
             s.flush();
             assert!(self.posted.send(w).is_ok());
         }
-        self.front.events.notify()
+        if notify {
+            self.front.events.notify()
+        }
     }
     fn read(&self, bar: usize, o: usize, n: u8) -> u64 {
         let mut s = self.front.state.lock().unwrap();
@@ -607,12 +609,16 @@ impl Pcie {
             && n >= 4
             && o & 3 == 0
         {
-            self.functions[if k == 0 { 0 } else { 1 + (k - 1) / 2 }].post(Write {
+            let w = Write {
                 bar: if k == 0 { 0 } else { (k - 1) % 2 },
                 o,
                 n,
                 v,
-            });
+            };
+            // Posting RX buffers cannot start DMA by itself. The next packet,
+            // register read or configuration change drains the same FIFO first.
+            let refill = k != 0 && w.bar == 0 && n == 4 && super::igb::rx_tail(o);
+            self.functions[if k == 0 { 0 } else { 1 + (k - 1) / 2 }].post(w, !refill);
         }
     }
 }

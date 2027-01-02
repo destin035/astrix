@@ -89,7 +89,6 @@ impl Worker {
     }
     fn run(&self) {
         precise_timers();
-        let mut last_io_burst = None;
         let mut m = self.mail.lock().unwrap();
         loop {
             // A hart parks on its executor, which owns both its mailbox and
@@ -109,7 +108,7 @@ impl Worker {
                 let due = m.deadlines.first_key_value().map(|(k, _)| k.0);
                 self.earlier_alarm.store(false, Ordering::Release);
                 drop(m);
-                j.run(self, due, &mut last_io_burst);
+                j.run(self, due);
                 self.load.fetch_sub(1, Ordering::AcqRel);
                 m = self.mail.lock().unwrap();
                 continue;
@@ -294,12 +293,7 @@ impl Actor {
             t.unpark();
         }
     }
-    fn run(
-        self: Arc<Self>,
-        worker: &Worker,
-        due: Option<Instant>,
-        last_io_burst: &mut Option<(u64, Instant)>,
-    ) {
+    fn run(self: Arc<Self>, worker: &Worker, due: Option<Instant>) {
         if self
             .state
             .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
@@ -310,13 +304,10 @@ impl Actor {
         self.signal.armed.store(false, Ordering::SeqCst);
         let mut poll = self.poll.lock().unwrap();
         let Some(p) = poll.as_mut() else { return };
-        // Stay with a hot hardware unit briefly. A doorbell/interrupt can then
-        // immediately be consumed without going through the kernel scheduler.
-        // The quiet and fairness deadlines bound both spinning and monopolization.
-
-        let mut active = false;
-        let next = 'burst: loop {
-            active |= self.signal.pending.swap(false, Ordering::SeqCst);
+        // Consume events published during execution before parking. A
+        // quiescent hart needs no host clock polling between interrupts.
+        let next = loop {
+            self.signal.pending.swap(false, Ordering::SeqCst);
             let next = p();
             if worker.load.load(Ordering::Relaxed) > 1
                 || worker.earlier_alarm.load(Ordering::Acquire)
@@ -325,50 +316,8 @@ impl Actor {
             {
                 break next;
             }
-            if matches!(next, Next::Ready) {
-                active = true;
-                continue;
-            }
-            // A periodic guest timer on an otherwise quiescent Linux board
-            // should not turn every virtual tick into a host busy-wait.
-            if !active {
+            if !matches!(next, Next::Ready) && !self.signal.pending.load(Ordering::Acquire) {
                 break next;
-            }
-            let now = Instant::now();
-            // Allow one short device round trip after an external event.
-            // Only a series of closely spaced events extends the handoff.
-            // A competing hart or hardware deadline always ends it; pure
-            // timer wakes on an idle guest do not enter this wait.
-            let hot = last_io_burst.is_some_and(|(id, last)| {
-                id == self.id && now.duration_since(last) <= Duration::from_micros(850)
-            });
-            *last_io_burst = Some((self.id, now));
-            let until = now + Duration::from_micros(if hot { 440 } else { 240 });
-            loop {
-                if self.signal.pending.load(Ordering::Acquire) {
-                    continue 'burst;
-                }
-                if self.state.load(Ordering::Acquire) == AGAIN
-                    && self
-                        .state
-                        .compare_exchange(AGAIN, RUNNING, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    continue 'burst;
-                }
-                let now = Instant::now();
-                if matches!(next,Next::At(t) if t<=now) {
-                    continue 'burst;
-                }
-                if now >= until
-                    || worker.load.load(Ordering::Relaxed) > 1
-                    || worker.earlier_alarm.load(Ordering::Acquire)
-                    || due.is_some_and(|t| t <= now)
-                    || self.state.load(Ordering::Relaxed) == CLOSED
-                {
-                    break 'burst next;
-                }
-                std::hint::spin_loop()
             }
         };
         if !matches!(next, Next::Ready) {

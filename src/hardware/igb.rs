@@ -80,6 +80,9 @@ fn queue(o: usize) -> Option<(bool, usize, usize)> {
     }
     None
 }
+pub(super) fn rx_tail(o: usize) -> bool {
+    matches!(queue(o), Some((false, _, 0x18)))
+}
 // Toeplitz contributions depend on the programmed key, not on each packet.
 // Two nibble tables per tuple byte fit all IPv4/IPv6 address-and-port inputs.
 struct RssKey(Box<[[[u32; 16]; 2]; 36]>);
