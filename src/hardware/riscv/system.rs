@@ -82,13 +82,28 @@ impl Hart {
         let vpn = va >> 12;
         let i = (vpn as usize) & 255;
         let e = self.tlb[kind][i];
-        if e.vpn == vpn && e.epoch == self.epoch {
+        // satp's low 60 bits identify the page-table root and ASID. Sv39
+        // is the only translated mode. Fetch ignores SUM/MXR, and a SUM
+        // transition must not evict otherwise identical executable mappings.
+        let protection = u64::from(mode)
+            | if kind == 0 {
+                0
+            } else {
+                ((status >> 19 & 1) << 3)
+                    | if mode == 1 {
+                        (status >> 18 & 1) << 2
+                    } else {
+                        0
+                    }
+            };
+        let domain = (self.csrs[0x180] & ((1u64 << 60) - 1)) | (protection << 60);
+        if e.vpn == vpn && e.domain == domain && e.fence == self.mapping_fence {
             return Ok(e.base | (va & 4095));
         }
-        self.walk(b, va, kind, mode)
+        self.walk(b, va, kind, mode, domain)
     }
     #[cold]
-    fn walk(&mut self, b: &mut impl Bus, va: u64, kind: usize, mode: u8) -> Res<u64> {
+    fn walk(&mut self, b: &mut impl Bus, va: u64, kind: usize, mode: u8, domain: u64) -> Res<u64> {
         let pf = Fault([12, 13, 15][kind], va);
         let af = Fault([1, 5, 7][kind], va);
         if ((va as i64) << 25 >> 25) as u64 != va {
@@ -138,7 +153,8 @@ impl Hart {
             }
             let pa = base | (va & mask);
             self.tlb[kind][vpn as usize & 255] = Translation {
-                epoch: self.epoch,
+                domain,
+                fence: self.mapping_fence,
                 vpn,
                 base: pa & !4095,
             };

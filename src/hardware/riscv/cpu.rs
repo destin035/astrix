@@ -82,7 +82,8 @@ impl Blocks {
 }
 #[derive(Clone, Copy)]
 pub(super) struct Translation {
-    pub(super) epoch: u64,
+    pub(super) domain: u64,
+    pub(super) fence: u64,
     pub vpn: u64,
     pub base: u64,
 }
@@ -132,7 +133,8 @@ impl Hart {
             reservation: None,
             tlb: Box::new(
                 [[Translation {
-                    epoch: 0,
+                    domain: 0,
+                    fence: 0,
                     vpn: u64::MAX,
                     base: 0,
                 }; 256]; 3],

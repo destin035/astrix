@@ -1,5 +1,7 @@
 #![cfg(target_arch = "x86_64")]
 use super::{Bus, cpu::Hart, decode::Ins};
+mod loops;
+use loops::LoopPlan;
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -9,7 +11,9 @@ use std::{
 };
 const SIZE: usize = 20 << 20;
 const TLB: usize = 1 << 16;
-const LOOK: usize = 1 << 13;
+// Per translation context. A real kernel's executable working set includes
+// both the networking fast path and its frequently crossed syscall boundaries.
+const LOOK: usize = 1 << 15;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct Page {
@@ -52,6 +56,7 @@ struct Context {
     ram_last: u64,
     read: *const Page,
     write: *const Page,
+
     lookup: *const Entry,
     remaining: i64,
     reason: u64,
@@ -70,21 +75,31 @@ struct Context {
     soft_irq: u64,
     bus: *const std::ffi::c_void,
     irq: unsafe extern "C" fn(*const Context) -> u64,
+    access_views: [[*const Page; 2]; 2],
+    supervisor_user_access: u32,
+    loop_bias: [u64; 2],
+    loop_left: u64,
+    loop_initial: u64,
 }
 unsafe extern "C" fn irq_line<B: Bus>(ctx: *const Context) -> u64 {
     let ctx = unsafe { &*ctx };
     let bus = unsafe { &*ctx.bus.cast::<B>() };
-    // Only SIE can change without leaving this translation. All other
+    // SIE is the only interrupt-enable bit writable without leaving this translation. All other
     // CSR and privilege state was snapshotted at entry; the device wires remain live.
     let mask = ctx.irq_mask[(unsafe { *ctx.status_ptr } as usize >> 1) & 1];
     u64::from(mask != 0 && mask & (ctx.soft_irq | bus.interrupt_lines()) != 0)
 }
+const LOOP_BIAS: i32 = std::mem::offset_of!(Context, loop_bias) as i32;
+const LOOP_LEFT: i32 = std::mem::offset_of!(Context, loop_left) as i32;
+const LOOP_INITIAL: i32 = std::mem::offset_of!(Context, loop_initial) as i32;
 const IRQ: i32 = std::mem::offset_of!(Context, irq) as i32;
 const X: i32 = std::mem::offset_of!(Context, x) as i32;
 const BIAS: i32 = std::mem::offset_of!(Context, ram_bias) as i32;
 const GUEST_PAGE: i32 = std::mem::offset_of!(Context, guest_page) as i32;
 const BASE: i32 = std::mem::offset_of!(Context, ram_base) as i32;
 const LAST: i32 = std::mem::offset_of!(Context, ram_last) as i32;
+const VIEWS: i32 = std::mem::offset_of!(Context, access_views) as i32;
+const CAN_SUM: i32 = std::mem::offset_of!(Context, supervisor_user_access) as i32;
 const READ: i32 = std::mem::offset_of!(Context, read) as i32;
 const WRITE: i32 = std::mem::offset_of!(Context, write) as i32;
 const LOOKUP: i32 = std::mem::offset_of!(Context, lookup) as i32;
@@ -246,6 +261,24 @@ impl E {
         if b & 7 == 4 {
             self.b(0x24);
         }
+        if mode == 0x40 {
+            self.b(off as u8)
+        } else if mode == 0x80 {
+            self.d(off)
+        }
+    }
+    fn indexed(&mut self, w: bool, op: &[u8], r: u8, base: u8, index: u8, off: i32) {
+        self.rex(w, r, index, base);
+        self.v.extend(op);
+        let mode = if off == 0 && base & 7 != 5 {
+            0
+        } else if i8::try_from(off).is_ok() {
+            0x40
+        } else {
+            0x80
+        };
+        self.b(mode | ((r & 7) << 3) | 4);
+        self.b(((index & 7) << 3) | (base & 7));
         if mode == 0x40 {
             self.b(off as u8)
         } else if mode == 0x80 {
@@ -495,17 +528,36 @@ struct Translations {
     seen: Box<[u64]>,
     serial: u64,
 }
+struct AccessBank {
+    read: Box<[Page]>,
+    write: Box<[Page]>,
+    touched_read: Vec<usize>,
+    touched_write: Vec<usize>,
+}
+impl AccessBank {
+    fn new(translated: bool) -> Self {
+        Self {
+            read: pages(translated),
+            write: pages(translated),
+            touched_read: Vec::new(),
+            touched_write: Vec::new(),
+        }
+    }
+    fn ensure(&mut self) {
+        if self.read.is_empty() {
+            self.read = pages(true);
+            self.write = pages(true);
+        }
+    }
+}
 struct Native {
     serial: u64,
     code_epoch: u64,
     touched_lookup: Vec<usize>,
     executable_buckets: Box<[u16]>,
     lookup: Box<[Entry]>,
-    read: Box<[Page]>,
-    write: Box<[Page]>,
+    banks: [AccessBank; 2],
     epoch: u64,
-    touched_read: Vec<usize>,
-    touched_write: Vec<usize>,
 }
 pub(super) struct Outcome {
     pub pc: u64,
@@ -516,16 +568,19 @@ pub(super) struct Outcome {
 impl Native {
     fn new(translated: bool) -> Self {
         Self {
-            lookup: vec![MISS; LOOK].into_boxed_slice(),
-            read: pages(translated),
-            write: pages(translated),
+            lookup: {
+                // Empty executable slots may be untouched zero pages. Only
+                // PC zero can match a zero tag, and only at its own hash slot.
+                let mut slots = unsafe { Box::<[Entry]>::new_zeroed_slice(LOOK).assume_init() };
+                slots[lookup_index(0)] = MISS;
+                slots
+            },
+            banks: [AccessBank::new(translated), AccessBank::new(false)],
             epoch: u64::MAX,
             serial: 0,
             code_epoch: u64::MAX,
             touched_lookup: Vec::new(),
             executable_buckets: vec![0; 1024].into_boxed_slice(),
-            touched_read: Vec::new(),
-            touched_write: Vec::new(),
         }
     }
     fn reset_lookup(&mut self) {
@@ -535,15 +590,20 @@ impl Native {
         }
     }
     fn reset_data(&mut self, epoch: u64) {
-        for i in self.touched_read.drain(..) {
-            self.read[i] = EMPTY;
-        }
-        for i in self.touched_write.drain(..) {
-            self.write[i] = EMPTY;
-        }
-        for slots in [&mut self.read, &mut self.write] {
-            if let Some(z) = slots.first_mut() {
-                z.tag = u64::MAX;
+        for bank in &mut self.banks {
+            if bank.read.is_empty() {
+                continue;
+            }
+            for i in bank.touched_read.drain(..) {
+                bank.read[i] = EMPTY;
+            }
+            for i in bank.touched_write.drain(..) {
+                bank.write[i] = EMPTY;
+            }
+            for slots in [&mut bank.read, &mut bank.write] {
+                if let Some(z) = slots.first_mut() {
+                    z.tag = u64::MAX;
+                }
             }
         }
         self.epoch = epoch;
@@ -552,34 +612,40 @@ impl Native {
         let vpn = va >> 12;
         let tag = page_tag(va);
         let i = (va >> 12) as usize & (TLB - 1);
-        for cache in [&mut self.read, &mut self.write] {
-            if let Some(e) = cache.get_mut(i)
-                && e.tag == tag
-            {
-                // Distinguish invalidated from untouched slots for sparse reset.
-                e.tag = u64::MAX;
+        for bank in &mut self.banks {
+            for cache in [&mut bank.read, &mut bank.write] {
+                if let Some(e) = cache.get_mut(i)
+                    && e.tag == tag
+                {
+                    // Distinguish invalidated from untouched slots for sparse reset.
+                    e.tag = u64::MAX;
+                }
             }
         }
         let used = &mut self.executable_buckets[exec_bucket(vpn)];
         if *used != 0 {
             for off in (0..4096).step_by(2) {
                 let e = &mut self.lookup[lookup_index((vpn << 12) | off)];
-                if e.tag & 1 == 0 && e.tag >> 12 == vpn {
+                if e.code != 0 && e.tag & 1 == 0 && e.tag >> 12 == vpn {
                     e.tag = u64::MAX - 2;
                     *used -= 1;
                 }
             }
         }
     }
-    pub(super) fn remember(&mut self, epoch: u64, kind: usize, va: u64, ptr: u64) {
+    pub(super) fn remember(&mut self, epoch: u64, kind: usize, va: u64, ptr: u64, sum: usize) {
         if self.epoch != epoch || kind == 0 {
             return;
         }
         let tag = page_tag(va);
+        let bank = &mut self.banks[sum];
+        if bank.read.is_empty() {
+            return;
+        }
         let (cache, touched) = if kind == 1 {
-            (&mut self.read, &mut self.touched_read)
+            (&mut bank.read, &mut bank.touched_read)
         } else {
-            (&mut self.write, &mut self.touched_write)
+            (&mut bank.write, &mut bank.touched_write)
         };
         let i = (va >> 12) as usize & (TLB - 1);
         if i != 0 && cache[i].tag == 0 {
@@ -701,17 +767,43 @@ impl Native {
                             return None;
                         }
                     }
-                    translations.compile(key, h, ops)
+                    let mut extended = [Ins::default(); 48];
+                    let mut len = ops.len();
+                    extended[..len].copy_from_slice(ops);
+                    if len == 16
+                        && !matches!(ops[len - 1].op, 0 | 0x63 | 0x67 | 0x6f | 0x73 | 0x0f)
+                        && let Some(page) = translations.pages.get(&ppn)
+                    {
+                        let mut off = (pc & 4095) as usize
+                            + ops.iter().map(|i| i.len as usize).sum::<usize>();
+                        while len < extended.len() && off + 4 <= 4096 {
+                            let raw =
+                                u32::from_le_bytes(page.image[off..off + 4].try_into().unwrap());
+                            let i = Ins::new(if raw & 3 == 3 { raw } else { raw & 0xffff });
+                            if !h.isa.permits(i)
+                                || !matches!(i.op, 3 | 0x23 | 0x13 | 0x1b | 0x33 | 0x3b | 0x63)
+                            {
+                                break;
+                            }
+                            extended[len] = i;
+                            len += 1;
+                            off += i.len as usize;
+                            if i.op == 0x63 {
+                                break;
+                            }
+                        }
+                    }
+                    translations.compile(key, h, ops, &extended[..len])
                 }
             };
             let addr = translations
                 .code
                 .addr(block.unwrap_or(translations.stub.interpret));
-            if entry.tag & 1 == 0 {
+            if entry.code != 0 && entry.tag & 1 == 0 {
                 self.executable_buckets[exec_bucket(entry.tag >> 12)] -= 1;
             }
             self.executable_buckets[exec_bucket(pc >> 12)] += 1;
-            if entry.tag == MISS.tag {
+            if entry.code == 0 {
                 self.touched_lookup.push(index);
             }
             self.lookup[index] = Entry {
@@ -725,14 +817,32 @@ impl Native {
         }
         let (ptr, base, len) = b.native_ram()?;
 
+        let supervisor = h.mode == 1 && h.data_translation();
+        let sum = usize::from(supervisor && h.csrs[0x300] & (1 << 18) != 0);
+        if sum != 0 {
+            self.banks[1].ensure();
+        }
+        // An unused SUM=1 bank need not be mapped into the host process.
+        // The first native attempt exits to the normal CSR path and returns
+        // here with SUM set; only then can translated code select either bank.
+        let can_sum = supervisor && !self.banks[1].read.is_empty();
+        let views = self
+            .banks
+            .each_ref()
+            .map(|b| [b.read.as_ptr(), b.write.as_ptr()]);
         let mut cx = Context {
             x: h.x.as_mut_ptr(),
             ram_base: base,
             guest_page: pc & !4095,
             ram_bias: ptr.wrapping_sub(base),
             ram_last: len,
-            read: self.read.as_ptr(),
-            write: self.write.as_ptr(),
+            read: views[sum][0],
+            write: views[sum][1],
+            access_views: views,
+            supervisor_user_access: can_sum as u32,
+            loop_bias: [0; 2],
+            loop_left: 0,
+            loop_initial: 0,
             lookup: self.lookup.as_ptr(),
             remaining: budget as i64,
             reason: 0,
@@ -810,7 +920,7 @@ impl Translations {
         self.seen.fill(0);
         self.serial = self.serial.wrapping_add(1);
     }
-    fn compile(&mut self, key: CodeKey, h: &Hart, ops: &[Ins]) -> Option<usize> {
+    fn compile(&mut self, key: CodeKey, h: &Hart, ops: &[Ins], extended: &[Ins]) -> Option<usize> {
         let start = if key.features & 2 != 0 {
             key.pc & 4095
         } else {
@@ -823,6 +933,18 @@ impl Translations {
             h.isa.has(super::Isa::C),
             key.features & 2 != 0,
         );
+        if extended.len() > ops.len()
+            && extended.iter().filter(|i| matches!(i.op, 3 | 0x23)).count() >= 4
+            && let Some(plan) = LoopPlan::analyze(start, extended, c.translated, c.compressed)
+        {
+            if plan.can_elide() {
+                c.loop_elided_version(plan, extended, true);
+            }
+            c.loop_version(plan, extended, true);
+        } else if let Some(plan) = LoopPlan::simple_analyze(start, ops, c.translated, c.compressed)
+        {
+            c.loop_version(plan, ops, false);
+        }
         let mut next = 0;
         for (index, &i) in ops.iter().enumerate() {
             if index < next {
@@ -912,6 +1034,7 @@ struct Compiler {
     faults: Vec<(usize, u64, i32)>,
     checked: Option<(u8, u64, u8)>,
     reuse_load: bool,
+    fast_loop: Option<LoopPlan>,
 }
 impl Compiler {
     // One emitter belongs to the translation cache. A block is never compiled
@@ -933,6 +1056,7 @@ impl Compiler {
         self.fp_written = false;
         self.checked = None;
         self.reuse_load = false;
+        self.fast_loop = None;
     }
     fn check(&mut self, cc: u8) {
         self.faults.push((self.e.j(Some(cc)), self.pc, self.done));
@@ -943,12 +1067,23 @@ impl Compiler {
         self.terminated = true;
     }
     fn tail(&mut self, target: u64) {
+        let Some(accounted) = self.loop_tail(target) else {
+            return;
+        };
         if target >> 12 != self.start_page || target & 4095 == 4094 {
             self.e.guest_pc(A, target, self.relative);
-            self.dynamic();
+            if accounted {
+                self.e.rr(true, 0x85, BUD, BUD);
+                self.exits.push(self.e.j(Some(14)));
+                self.dispatches.push(self.e.j(None));
+            } else {
+                self.dynamic();
+            }
             return;
         }
-        self.e.finish(self.done);
+        if !accounted {
+            self.e.finish(self.done);
+        }
         let link = self.e.j(Some(15));
         self.links.push((target, link));
         self.e.here(link);
@@ -1199,19 +1334,22 @@ impl Compiler {
             // offset + RAM host pointer (= bias + base)
             self.e.mem(true, &[0x03], A, CT, BIAS);
         } else {
-            // A slot is 16 bytes: take the index from bits 12..28 and
-            // scale it in one shift/mask pair using the low 32 address bits.
-            self.e.rr(false, 0x89, D, A);
-            self.e.shift(false, D, 5, 8);
-            self.e.alu_i(false, D, 4, ((TLB - 1) << 4) as i32);
-            self.e
-                .mem(true, &[0x03], D, CT, if write { WRITE } else { READ });
-            self.e.mov(C, A);
-            self.e.alu_i(true, C, 4, (!4095i32) | (n as i32 - 1));
-            self.e.mem(true, &[0x3b], C, D, 0);
-            self.check(5);
-            self.e.mem(true, &[0x03], A, D, 8);
+            self.translated_address(n, write);
         }
+    }
+    fn translated_address(&mut self, n: u8, write: bool) {
+        // A slot is 16 bytes: take the index from bits 12..28 and
+        // scale it in one shift/mask pair using the low 32 address bits.
+        self.e.rr(false, 0x89, D, A);
+        self.e.shift(false, D, 5, 8);
+        self.e.alu_i(false, D, 4, ((TLB - 1) << 4) as i32);
+        self.e
+            .mem(true, &[0x03], D, CT, if write { WRITE } else { READ });
+        self.e.mov(C, A);
+        self.e.alu_i(true, C, 4, (!4095i32) | (n as i32 - 1));
+        self.e.mem(true, &[0x3b], C, D, 0);
+        self.check(5);
+        self.e.mem(true, &[0x03], A, D, 8);
     }
     fn memory(&mut self, i: Ins) -> bool {
         let fp = matches!(i.op, 7 | 0x27);
@@ -1221,6 +1359,9 @@ impl Compiler {
             return false;
         }
         let n = 1 << (f & 3);
+        if let Some(done) = self.loop_memory(i, n, write, f) {
+            return done;
+        }
         let key = (i.a, i.imm, n);
         if write && self.checked == Some(key) {
             self.e.mov(A, D)
@@ -1567,7 +1708,7 @@ impl Compiler {
     }
     fn status(&mut self, i: Ins) -> bool {
         // SSTATUS is an alias, not a second CSR. Only the common interrupt-
-        // enable set/clear operations are eligible for the native path.
+        // enable and supervisor user-memory access operations have native paths.
         let writes = i.a != 0;
         if !matches!(i.f, 2 | 3 | 6 | 7) || (i.f >= 6 && writes && i.a != 2) {
             return false;
@@ -1580,6 +1721,33 @@ impl Compiler {
             self.e.mem(false, &[0x83], 7, CT, DIRTY);
             self.e.b(0);
             self.check(5); // Reconcile accrued FP state before observing SD.
+        }
+        // SUM affects data accesses to user pages, not supervisor instruction
+        // fetch. Select a previously checked permission bank in-place. The two
+        // banks share no data translations and are both invalidated by a fence.
+        let mut selected = None;
+        if writes && i.f < 4 {
+            let v = self.e.get(i.a, A);
+            self.e.mov(A, v);
+            self.e.alu_i(true, A, 7, 1 << 18);
+            let normal = self.e.j(Some(5));
+            self.e.mem(false, &[0x83], 7, CT, CAN_SUM);
+            self.e.b(0);
+            self.check(4);
+            self.e.load(D, CT, STATUS_PTR);
+            if i.rd != 0 {
+                self.e.load(C, D, 0);
+            }
+            let set = i.f == 2;
+            self.e.mem(true, &[0x81], if set { 1 } else { 4 }, D, 0);
+            self.e.d(if set { 1 << 18 } else { !(1 << 18) });
+            let bank = VIEWS + if set { 16 } else { 0 };
+            self.e.load(A, CT, bank);
+            self.e.save(CT, READ, A);
+            self.e.load(A, CT, bank + 8);
+            self.e.save(CT, WRITE, A);
+            selected = Some(self.e.j(None));
+            self.e.here(normal);
         }
         if writes && i.f < 4 {
             let val = self.e.get(i.a, A);
@@ -1606,6 +1774,9 @@ impl Compiler {
                 e.v.extend([0xf7, 0xd0]);
                 e.mem(true, &[0x21], A, D, 0);
             }
+        }
+        if let Some(j) = selected {
+            e.here(j);
         }
         if i.rd != 0 {
             e.mov(A, C);
@@ -1832,7 +2003,9 @@ impl Key {
             satp,
             status: ((data as u64) << 11)
                 | if data != 3 && satp >> 60 != 0 {
-                    s & (3 << 18)
+                    // Supervisor fetch is unchanged by SUM. Its two data permission
+                    // domains stay strictly separate inside this context.
+                    s & (if h.mode == 1 { 1 << 19 } else { 3 << 18 })
                 } else {
                     0
                 },
@@ -1900,9 +2073,8 @@ impl Pool {
             x.key = key;
             x.engine.reset_lookup();
             x.engine.reset_data(h.mapping_fence);
-            if h.data_translation() && x.engine.read.is_empty() {
-                x.engine.read = pages(true);
-                x.engine.write = pages(true);
+            if h.data_translation() {
+                x.engine.banks[0].ensure();
             }
             i
         };
@@ -1918,15 +2090,17 @@ impl Pool {
         }
     }
     pub fn remember(&mut self, h: &Hart, kind: usize, va: u64, ptr: u64) {
+        let sum =
+            usize::from(h.mode == 1 && h.csrs[0x300] & (1 << 18) != 0 && h.data_translation());
         if self.active_epoch == h.epoch {
             self.contexts[self.active]
                 .engine
-                .remember(h.mapping_fence, kind, va, ptr);
+                .remember(h.mapping_fence, kind, va, ptr, sum);
             return;
         }
         let key = Key::of(h);
         if let Some(x) = self.contexts.iter_mut().find(|x| x.key == key) {
-            x.engine.remember(h.mapping_fence, kind, va, ptr)
+            x.engine.remember(h.mapping_fence, kind, va, ptr, sum)
         }
     }
 }
