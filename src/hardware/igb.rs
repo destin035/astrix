@@ -1,9 +1,10 @@
 // Intel 82576EB: per-LAN register file, Clause 22 PHY, advanced TX/RX rings.
 // The two PCI functions share their serial EEPROM and communicate over real frames.
 use super::DmaMemory;
-use crate::hardware::ethernet::Jack;
+use crate::hardware::ethernet::{Frame, Frames, Jack, PartialSum, Payload, Port, Spare};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, atomic::Ordering};
-use std::{cell::Cell, rc::Rc};
+use std::time::{Duration, Instant};
 const RCTL: usize = 0x100;
 const TCTL: usize = 0x400;
 const ICR: usize = 0xc0;
@@ -19,10 +20,10 @@ fn u64le(s: &[u8]) -> u64 {
 }
 pub(super) struct Shared {
     words: [u16; 512],
-    semaphore: Cell<u32>,
-    sw_fw: Cell<u32>,
+    semaphore: AtomicU32,
+    sw_fw: AtomicU32,
 }
-pub(super) fn nvm(p: &[Arc<Jack>; 2]) -> Rc<Shared> {
+pub(super) fn nvm(p: &[Arc<Jack>; 2]) -> Arc<Shared> {
     let mut w = [0xffff; 512];
     w[0x0c] = 0x8086;
     w[0x0d] = 0x10c9;
@@ -39,10 +40,10 @@ pub(super) fn nvm(p: &[Arc<Jack>; 2]) -> Rc<Shared> {
         }
     }
     w[0x3f] = 0xbabau16.wrapping_sub(w[..0x3f].iter().fold(0u16, |a, b| a.wrapping_add(*b)));
-    Rc::new(Shared {
+    Arc::new(Shared {
         words: w,
-        semaphore: Cell::new(0),
-        sw_fw: Cell::new(0),
+        semaphore: AtomicU32::new(0),
+        sw_fw: AtomicU32::new(0),
     })
 }
 #[derive(Clone, Copy, Default)]
@@ -79,34 +80,129 @@ fn queue(o: usize) -> Option<(bool, usize, usize)> {
     }
     None
 }
+// Toeplitz contributions depend on the programmed key, not on each packet.
+// Two nibble tables per tuple byte fit all IPv4/IPv6 address-and-port inputs.
+struct RssKey(Box<[[[u32; 16]; 2]; 36]>);
+impl RssKey {
+    fn update(&mut self, words: &[u32]) {
+        let mut key = [0u8; 40];
+        for (bytes, word) in key.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *bytes = word.to_le_bytes();
+        }
+        let mut window = u32::from_be_bytes(key[..4].try_into().unwrap());
+        for (lookup, &next) in self.0.iter_mut().zip(&key[4..]) {
+            let mut bits = [0; 8];
+            for (j, contribution) in bits.iter_mut().enumerate() {
+                *contribution = window;
+                window = window << 1 | u32::from((next >> (7 - j)) & 1);
+            }
+            for (half, nibble) in lookup.iter_mut().enumerate() {
+                for n in 1usize..16 {
+                    nibble[n] =
+                        nibble[n & (n - 1)] ^ bits[half * 4 + 3 - n.trailing_zeros() as usize];
+                }
+            }
+        }
+    }
+    fn hash(&self, addresses: &[u8], ports: &[u8]) -> u32 {
+        self.0
+            .iter()
+            .zip(addresses.iter().chain(ports))
+            .fold(0, |v, (t, &b)| {
+                v ^ t[0][usize::from(b >> 4)] ^ t[1][usize::from(b & 15)]
+            })
+    }
+}
+// Lazily retain a bounded set of DMA snapshots and wire headers. No reserve
+// for unused cards, and a burst of jumbo frames cannot displace small headers.
+#[derive(Default)]
+struct Buffers {
+    bytes: [Vec<Vec<u8>>; 4],
+    packets: Vec<Arc<Vec<u8>>>,
+}
+impl Buffers {
+    fn class(n: usize) -> usize {
+        match n {
+            0..=256 => 0,
+            257..=2048 => 1,
+            2049..=16384 => 2,
+            _ => 3,
+        }
+    }
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let mut v = self.bytes[Self::class(n)].pop().unwrap_or_default();
+        v.reserve(n);
+        v
+    }
+    fn packet(&mut self, data: Vec<u8>) -> (Arc<Vec<u8>>, Vec<u8>) {
+        while let Some(mut p) = self.packets.pop() {
+            if let Some(v) = Arc::get_mut(&mut p) {
+                let spare = std::mem::replace(v, data);
+                return (p, spare);
+            }
+        }
+        (Arc::new(data), Vec::new())
+    }
+    fn keep(&mut self, spare: Spare) {
+        let mut v = match spare {
+            Spare::Bytes(v) => v,
+            Spare::Packet(p) => {
+                if p.capacity() <= 131072 && self.packets.len() < 32 {
+                    self.packets.push(p);
+                }
+                return;
+            }
+        };
+        let cap = v.capacity();
+        let class = Self::class(cap);
+        if cap != 0 && cap <= 131072 && self.bytes[class].len() < [256, 64, 16, 16][class] {
+            v.clear();
+            self.bytes[class].push(v);
+        }
+    }
+}
 pub(super) struct Mac {
     r: Box<[u32]>,
-    port: Arc<Jack>,
-    nvm: Rc<Shared>,
+    port: Port,
+    outbound: Frames,
+    nvm: Arc<Shared>,
     function: usize,
     phy: [u16; 32],
     phy_pages: std::collections::BTreeMap<u16, u16>,
+    rss_key: Option<RssKey>,
     tx: [Tx; 16],
     tails: u16,
     dirty: bool,
     legacy_sent: bool,
     ext_sent: u32,
+    next_irq: [Option<Instant>; 10],
+    due: Option<Instant>,
+    incoming: Frames,
+    buffers: Buffers,
+    returned: std::collections::VecDeque<Spare>,
     mode: u8,
 }
 impl Mac {
-    pub fn new(port: Arc<Jack>, nvm: Rc<Shared>, function: usize) -> Self {
+    pub fn new(port: Arc<Jack>, nvm: Arc<Shared>, function: usize) -> Self {
         let mut s = Self {
             r: vec![0; 0x20000 / 4].into_boxed_slice(),
-            port,
+            port: Port::new(port),
+            outbound: Frames::with_capacity(64),
             nvm,
             function,
             phy: [0; 32],
             phy_pages: Default::default(),
+            rss_key: None,
             tx: Default::default(),
             tails: 0,
             dirty: false,
             legacy_sent: false,
             ext_sent: 0,
+            next_irq: [None; 10],
+            due: None,
+            incoming: Frames::new(),
+            buffers: Buffers::default(),
+            returned: Default::default(),
             mode: 0,
         };
         s.reset();
@@ -123,8 +219,12 @@ impl Mac {
     }
     pub fn reset(&mut self) {
         self.r.fill(0);
+        self.rss_key = None;
         self.ext_sent = 0;
+        self.next_irq.fill(None);
+        self.due = None;
         self.tx = Default::default();
+        self.outbound.clear();
         self.tails = 0;
         self.dirty = true;
         self.legacy_sent = false;
@@ -250,10 +350,16 @@ impl Mac {
     pub fn intx(&self) -> bool {
         self.get(ICR) & self.get(IMS) != 0
     }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.due
+    }
     pub fn work(&self) -> bool {
+        self.due.is_some_and(|t| Instant::now() >= t) || self.work_now()
+    }
+    pub fn work_now(&self) -> bool {
         self.dirty
             || self.tails != 0
-            || self.port.ready.load(Ordering::Acquire)
+            || self.port.ready()
             || self.port.mode.load(Ordering::Acquire) != self.mode
     }
     pub fn read(&mut self, mut o: usize) -> u32 {
@@ -271,12 +377,8 @@ impl Mac {
                         0
                     }
             }
-            0x5b50 => {
-                let v = self.nvm.semaphore.get();
-                self.nvm.semaphore.set(v | 1);
-                v
-            }
-            0x5b5c => self.nvm.sw_fw.get(),
+            0x5b50 => self.nvm.semaphore.fetch_or(1, Ordering::AcqRel),
+            0x5b5c => self.nvm.sw_fw.load(Ordering::Acquire),
             ICR => {
                 let v = self.get(ICR) | if self.intx() { 1 << 31 } else { 0 };
                 self.set(ICR, 0);
@@ -314,8 +416,8 @@ impl Mac {
         }
         match o {
             0 if v & (1 << 26) != 0 => self.reset(),
-            0x5b50 => self.nvm.semaphore.set(v & 3),
-            0x5b5c => self.nvm.sw_fw.set(v & 65535),
+            0x5b50 => self.nvm.semaphore.store(v & 3, Ordering::Release),
+            0x5b5c => self.nvm.sw_fw.store(v & 65535, Ordering::Release),
             8 | 0x1010 | 0xb600..0xb700 => (),
             0x10 => self.set(
                 o,
@@ -390,7 +492,26 @@ impl Mac {
                 self.ext_sent &= !v;
                 self.set(EIMS, self.get(EIMS) & !v)
             }
+            0x1514 => {
+                self.set(o, v);
+                self.dirty = true;
+            }
+            0x1680..0x16a8 => {
+                // The count-ignore command bit is not a stored interval bit.
+                self.set(o, v & !(1 << 31));
+                if v & (1 << 31) == 0 {
+                    self.next_irq[(o - 0x1680) / 4] = None;
+                    self.dirty = true;
+                }
+            }
             0x2c | 0x30 | 0x170 => self.set(o, v & 65535),
+            0x5c80..0x5ca8 => {
+                self.set(o, v);
+                let key = self
+                    .rss_key
+                    .get_or_insert_with(|| RssKey(Box::new([[[0; 16]; 2]; 36])));
+                key.update(&self.r[0x5c80 / 4..0x5ca8 / 4]);
+            }
             0x4010..0x4100 => (),
             _ => self.set(o, v),
         }
@@ -471,27 +592,25 @@ impl Mac {
         } else {
             return (0, 0, 0);
         };
-        let key = |i: usize| self.get(0x5c80 + (i / 4) * 4).to_le_bytes()[i % 4];
-        let mut window = u32::from_be_bytes([key(0), key(1), key(2), key(3)]);
-        let mut hash = 0;
-        for (i, &byte) in addresses.iter().chain(l4).enumerate() {
-            let next = key(i + 4);
-            for j in 0..8 {
-                if byte & (0x80 >> j) != 0 {
-                    hash ^= window
-                }
-                window = (window << 1) | u32::from((next >> (7 - j)) & 1)
-            }
-        }
+        let hash = self.rss_key.as_ref().map_or(0, |k| k.hash(addresses, l4));
         let ix = (hash & 127) as usize;
         let q = (self.get(0x5c00 + ix / 4 * 4) >> (8 * (ix % 4))) & 7;
         (q as usize, hash, kind)
     }
-    fn receive(&mut self, b: &mut impl DmaMemory, mut f: Vec<u8>) {
-        if self.get(RCTL) & 2 == 0 || !self.filter(&f) {
+    fn receive(&mut self, b: &mut impl DmaMemory, frame: &mut Frame) {
+        if self.get(RCTL) & (1 << 26) == 0 {
+            frame.flatten()
+        }
+        let Frame {
+            bytes: f,
+            sum,
+            payload,
+        } = frame;
+        let tail = payload.as_ref().map_or(&[][..], Payload::bytes);
+        if self.get(RCTL) & 2 == 0 || !self.filter(f) {
             return;
         }
-        if f.len()
+        if f.len() + tail.len()
             > if self.get(RCTL) & 32 != 0 {
                 self.get(0x5004).saturating_sub(4) as usize
             } else {
@@ -501,7 +620,7 @@ impl Mac {
             self.add(0x40ac, 1);
             return;
         }
-        let (q, hash, rss) = self.steer(&f);
+        let (q, hash, rss) = self.steer(f);
         let r = ring(false, q);
         if self.get(r + 0x28) & EN == 0 {
             return;
@@ -518,12 +637,17 @@ impl Mac {
             }
             if self.get(0) & (1 << 30) != 0 {
                 f.drain(12..16);
+                if sum.start >= 16 {
+                    sum.start -= 4
+                } else {
+                    sum.len = 0
+                }
                 vp = 8
             }
         }
-        let cs = rx_checksum(&f, self.get(0x5000));
+        let cs = rx_checksum(f, tail, self.get(0x5000), *sum);
         if self.get(RCTL) & (1 << 26) == 0 {
-            let crc = crc(&f, 0xedb88320);
+            let crc = crc(f, 0xedb88320);
             f.extend(crc.to_le_bytes())
         }
         let count = self.get(r + 8) / 16;
@@ -539,25 +663,31 @@ impl Mac {
         } else {
             2048
         };
-        if f.len().div_ceil(chunk) > (t + count - h) as usize % count as usize {
+        let length = f.len() + tail.len();
+        if length.div_ceil(chunk) > (t + count - h) as usize % count as usize {
             self.add(0x4010, 1);
             return;
         }
         let mut i = h;
         let mut pos = 0;
-        while pos < f.len() {
+        while pos < length {
             let Some(a) = self.address(r, i) else { return };
             let mut d = [0; 16];
             if b.read(a, &mut d).is_err() {
                 return;
             }
             let dst = u64le(&d);
-            let n = (f.len() - pos).min(chunk);
-            if b.write(dst, &f[pos..pos + n]).is_err() {
+            let n = (length - pos).min(chunk);
+            let head_n = n.min(f.len().saturating_sub(pos));
+            let h = pos.min(f.len());
+            let t = pos.saturating_sub(f.len());
+            if b.write_pair(dst, &f[h..h + head_n], &tail[t..t + n - head_n])
+                .is_err()
+            {
                 return;
             }
             pos += n;
-            let last = pos == f.len();
+            let last = pos == length;
             d.fill(0);
             let st = 1 | if last { 2 | cs | vp } else { 0 };
             if advanced {
@@ -572,6 +702,8 @@ impl Mac {
                 d[13] = (st >> 24) as u8;
                 d[14..].copy_from_slice(&vlan.to_le_bytes())
             }
+            // Both DD and the length polled by igb are in the aligned final
+            // 64-bit writeback beat. Publish that beat as one transaction.
             if b.write(a, &d).is_err() {
                 return;
             }
@@ -579,25 +711,30 @@ impl Mac {
             self.set(r + 16, i);
         }
         self.add(0x4074, 1);
-        self.add(0x4088, f.len() as u32);
+        self.add(0x4088, length as u32);
         self.event(128, Some((q, false)))
     }
-    fn wire(&mut self, b: &mut impl DmaMemory, mut f: Vec<u8>) {
-        if f.len() < 14 {
+    fn wire(&mut self, b: &mut impl DmaMemory, mut frame: Frame, buffers: &mut Buffers) {
+        if frame.bytes.len() < 14 {
             return;
         }
-        if self.get(TCTL) & 8 != 0 && f.len() < 60 {
-            f.resize(60, 0)
+        if self.get(TCTL) & 8 != 0 && frame.len() < 60 {
+            frame.flatten();
+            frame.bytes.resize(60, 0)
         }
         self.add(0x4080, 1);
-        self.add(0x4090, f.len() as u32);
+        self.add(0x4090, frame.len() as u32);
         if self.get(RCTL) & 0xc0 == 0x40 || self.phy[0] & 0x4000 != 0 {
-            self.receive(b, f)
+            self.receive(b, &mut frame);
+            frame.return_buffers(|v| buffers.keep(v));
         } else if self.link() {
-            self.port.transmit(f)
+            self.outbound.push_back(frame);
+            if self.outbound.len() >= 64 {
+                self.port.transmit_batch(&mut self.outbound);
+            }
         }
     }
-    fn transmit(&mut self, b: &mut impl DmaMemory, q: usize) {
+    fn transmit(&mut self, b: &mut impl DmaMemory, q: usize, buffers: &mut Buffers) {
         let r = ring(true, q);
         let count = self.get(r + 8) / 16;
         let mut h = self.get(r + 16);
@@ -632,13 +769,23 @@ impl Mac {
             } else {
                 let n = (flags & 65535) as usize;
                 let tx = &mut self.tx[q];
+                if tx.frame.capacity() == 0 && !tx.discard && n != 0 {
+                    let hint = if advanced && flags >> 31 != 0 {
+                        let ctx = &tx.ctx[((meta >> 4) & 1) as usize];
+                        let h = ((ctx.lens >> 9) & 127) + (ctx.lens & 511) + ((ctx.seg >> 8) & 255);
+                        (h + (meta >> 14)) as usize
+                    } else {
+                        n
+                    };
+                    // Descriptor length is only a capacity hint. Every segment
+                    // still undergoes the same length, DMA and protocol checks.
+                    tx.frame = buffers.take(hint.max(n).min(131072));
+                }
                 tx.packet_meta.get_or_insert(meta);
                 if !tx.discard {
                     if tx.frame.len() + n <= 131072 {
-                        if let Ok(data) = b.source(u64le(&d), n) {
-                            tx.frame.extend_from_slice(data)
-                        } else {
-                            tx.discard = true
+                        if b.read_append(u64le(&d), n, &mut tx.frame).is_err() {
+                            tx.discard = true;
                         }
                     } else {
                         tx.discard = true
@@ -649,8 +796,14 @@ impl Mac {
                     let f = std::mem::take(&mut tx.frame);
                     let bad = std::mem::take(&mut tx.discard);
                     let ctx = tx.ctx[((first >> 4) & 1) as usize];
-                    if !bad {
-                        process_frame(f, ctx, flags, first, |x| self.wire(b, x))
+                    if !bad
+                        && let Some(mut buffer) =
+                            process_frame(f, ctx, flags, first, buffers, |x, bufs| {
+                                self.wire(b, x, bufs)
+                            })
+                    {
+                        buffer.clear();
+                        self.tx[q].frame = buffer;
                     }
                 }
             }
@@ -670,23 +823,56 @@ impl Mac {
     pub fn tick(&mut self, b: &mut impl DmaMemory) -> u32 {
         self.sample_link();
         let mut q = self.tails;
+        let mut buffers = std::mem::take(&mut self.buffers);
+        if q != 0 {
+            self.port.reclaim(|v| buffers.keep(v));
+        }
         while q != 0 {
             let i = q.trailing_zeros() as usize;
             q &= q - 1;
-            self.transmit(b, i)
+            self.transmit(b, i, &mut buffers)
         }
-        for _ in 0..64 {
-            let Some(f) = self.port.receive() else { break };
-            self.receive(b, f)
+        self.buffers = buffers;
+        if !self.outbound.is_empty() {
+            self.port.transmit_batch(&mut self.outbound);
         }
+        let mut incoming = std::mem::take(&mut self.incoming);
+        self.port.receive_batch(&mut incoming);
+        for mut f in incoming.drain(..) {
+            self.receive(b, &mut f);
+            f.return_buffers(|v| self.returned.push_back(v));
+        }
+        if !self.returned.is_empty() {
+            self.port.give_back(&mut self.returned);
+        }
+        self.incoming = incoming;
         self.dirty = false;
+        self.due = None;
         if self.get(0x1514) & 16 != 0 {
-            let bits = self.get(EICR) & self.get(EIMS) & !self.ext_sent & 0x3ff;
+            let eligible = self.get(EICR) & self.get(EIMS) & !self.ext_sent & 0x3ff;
+            let mut bits = eligible;
+            if eligible != 0 {
+                let now = Instant::now();
+                for i in 0..10 {
+                    if eligible & (1 << i) == 0 {
+                        continue;
+                    }
+                    if let Some(d) = self.next_irq[i]
+                        && d > now
+                    {
+                        self.due = Some(self.due.map_or(d, |v| v.min(d)));
+                        bits &= !(1 << i);
+                    } else {
+                        let ns = u64::from(self.get(0x1680 + 4 * i) & 0x7ffe) * 256;
+                        self.next_irq[i] = Some(now + Duration::from_nanos(ns));
+                    }
+                }
+            }
             self.set(EICR, self.get(EICR) & !(bits & self.get(0x152c)));
             if self.get(0x1514) & (1 << 30) != 0 {
                 self.set(EIMS, self.get(EIMS) & !(bits & self.get(0x1530)));
             }
-            self.ext_sent = self.get(EICR) & self.get(EIMS) & 0x3ff;
+            self.ext_sent = self.get(EICR) & self.get(EIMS) & 0x3ff & !(eligible & !bits);
             bits
         } else if self.intx() && !self.legacy_sent {
             self.legacy_sent = true;
@@ -707,9 +893,22 @@ fn crc(bytes: &[u8], poly: u32) -> u32 {
     !v
 }
 fn sum(bytes: &[u8]) -> u32 {
-    bytes.chunks(2).fold(0, |s, b| {
-        s + (u32::from(b[0]) << 8) + u32::from(*b.get(1).unwrap_or(&0))
-    })
+    let (words, tail) = bytes.as_chunks::<2>();
+    words.iter().fold(
+        u32::from(tail.first().copied().unwrap_or(0)) << 8,
+        |s, &word| s + u32::from(u16::from_be_bytes(word)),
+    )
+}
+fn joined_sum(head: &[u8], tail: &[u8]) -> u32 {
+    let a = sum(head);
+    if tail.is_empty() {
+        return a;
+    }
+    if head.len() & 1 == 0 {
+        return a + sum(tail);
+    }
+    // The odd byte at the end of the header occupies the high half.
+    a + u32::from(tail[0]) + sum(&tail[1..])
 }
 fn fold(mut v: u32) -> u16 {
     while v >> 16 != 0 {
@@ -723,7 +922,7 @@ fn be16(b: &[u8]) -> usize {
 fn word(b: &mut [u8], o: usize, v: u16) {
     b[o..o + 2].copy_from_slice(&v.to_be_bytes())
 }
-fn rx_checksum(f: &[u8], ctrl: u32) -> u32 {
+fn rx_checksum(f: &[u8], tail: &[u8], ctrl: u32, cached: PartialSum) -> u32 {
     if f.len() < 14 {
         return 4;
     }
@@ -738,7 +937,12 @@ fn rx_checksum(f: &[u8], ctrl: u32) -> u32 {
         0x800 if p.len() >= 20 && p[0] >> 4 == 4 => {
             let off = usize::from(p[0] & 15) * 4;
             let end = be16(&p[2..]);
-            if off < 20 || off > end || end > p.len() || be16(&p[6..]) & 0x3fff != 0 {
+            if off < 20
+                || off > end
+                || off > p.len()
+                || end > p.len() + tail.len()
+                || be16(&p[6..]) & 0x3fff != 0
+            {
                 return 4;
             }
             if ctrl & (1 << 8) != 0 && fold(sum(&p[..off])) != 0 {
@@ -748,7 +952,7 @@ fn rx_checksum(f: &[u8], ctrl: u32) -> u32 {
         }
         0x86dd if p.len() >= 40 && p[0] >> 4 == 6 => {
             let end = 40 + be16(&p[4..]);
-            if end > p.len() {
+            if end > p.len() + tail.len() {
                 return 4;
             }
             (p[6], sum(&p[8..40]), 40, end)
@@ -761,31 +965,46 @@ fn rx_checksum(f: &[u8], ctrl: u32) -> u32 {
     let n = end - off;
     let st = match proto {
         6 if n >= 20 => 0x20,
-        17 if n >= 8 && be16(&p[off + 6..]) != 0 => 0x10,
+        17 if n >= 8 && off + 8 <= p.len() && be16(&p[off + 6..]) != 0 => 0x10,
         _ => return 4,
     };
-    st | if fold(pseudo + u32::from(proto) + n as u32 + sum(&p[off..end])) != 0 {
+    let data_sum = if cached.start == ip + off && cached.len == n {
+        cached.value
+    } else {
+        joined_sum(
+            &p[off..end.min(p.len())],
+            &tail[..end.saturating_sub(p.len())],
+        )
+    };
+    st | if fold(pseudo + u32::from(proto) + n as u32 + data_sum) != 0 {
         1 << 29
     } else {
         0
     }
 }
 fn process_frame(
-    mut f: Vec<u8>,
+    f: Vec<u8>,
     ctx: Context,
     flags: u32,
     meta: u32,
-    mut emit: impl FnMut(Vec<u8>),
-) {
+    buffers: &mut Buffers,
+    mut emit: impl FnMut(Frame, &mut Buffers),
+) -> Option<Vec<u8>> {
     let ip = ((ctx.lens >> 9) & 127) as usize;
     let l4 = ip + (ctx.lens & 511) as usize;
     let tcp = ctx.kind & 0x1800 == 0x800;
     let sctp = ctx.kind & 0x1800 == 0x1000;
-    let put = |mut pkt: Vec<u8>, seg: bool, emit: &mut dyn FnMut(Vec<u8>)| {
+    let put = |mut pkt: Vec<u8>,
+               payload: Option<Payload>,
+               seg: bool,
+               emit: &mut dyn FnMut(Frame, &mut Buffers),
+               buffers: &mut Buffers| {
+        let mut partial = PartialSum::default();
         if l4 <= pkt.len() && ip < l4 {
             let v4 = pkt[ip] >> 4 == 4;
             let v6 = pkt[ip] >> 4 == 6;
-            let n = (pkt.len() - l4) as u32;
+            let tail = payload.as_ref().map_or(&[][..], Payload::bytes);
+            let n = (pkt.len() + tail.len() - l4) as u32;
             if v4 && ip + 20 <= l4 && (meta & 256 != 0 || seg) {
                 word(&mut pkt, ip + 10, 0);
                 let c = fold(sum(&pkt[ip..l4]));
@@ -806,11 +1025,17 @@ fn process_frame(
                     } else {
                         sum(&pkt[ip + 8..ip + 40])
                     };
-                    let mut c = fold(seed + if tcp { 6 } else { 17 } + n + sum(&pkt[l4..]));
+                    let data_sum = joined_sum(&pkt[l4..], tail);
+                    let mut c = fold(seed + if tcp { 6 } else { 17 } + n + data_sum);
                     if !tcp && c == 0 {
                         c = 65535
                     }
                     word(&mut pkt, l4 + o, c);
+                    partial = PartialSum {
+                        start: l4,
+                        len: n as usize,
+                        value: u32::from(!fold(data_sum)) + u32::from(c),
+                    };
                 }
             }
         }
@@ -818,17 +1043,29 @@ fn process_frame(
             let tag = (ctx.lens >> 16) as u16;
             let tag = tag.to_be_bytes();
             pkt.splice(12..12, [0x81, 0, tag[0], tag[1]]);
+            if partial.start >= 12 {
+                partial.start += 4
+            } else {
+                partial.len = 0
+            }
         }
-        emit(pkt);
+        emit(
+            Frame {
+                bytes: pkt,
+                payload,
+                sum: partial,
+            },
+            buffers,
+        );
     };
     if flags >> 31 == 0 {
-        put(f, false, &mut emit);
-        return;
+        put(f, None, false, &mut emit, buffers);
+        return None;
     }
     let h = l4 + ((ctx.seg >> 8) & 255) as usize;
     let mss = (ctx.seg >> 16) as usize;
     if mss == 0 || h > f.len() || ip + 20 > l4 || l4 + if tcp { 20 } else { 8 } > h {
-        return;
+        return Some(f);
     }
     let v4 = f[ip] >> 4 == 4;
     let id = be16(&f[ip + 4..]) as u16;
@@ -837,18 +1074,38 @@ fn process_frame(
     } else {
         0
     };
-    let data = f.split_off(h);
+    if !v4 && ip + 40 > l4 {
+        return Some(f);
+    }
+    let (shared, spare) = buffers.packet(f);
+    let (hdr, data) = shared.split_at(h);
+    // Only well-formed TCP headers are split from their payload. Other frame
+    // formats keep the contiguous representation used for their offloads.
+    let split = tcp
+        && ((v4 && ip + usize::from(hdr[ip] & 15) * 4 == l4 && hdr[ip + 9] == 6)
+            || (!v4 && hdr[ip] >> 4 == 6 && ip + 40 == l4 && hdr[ip + 6] == 6))
+        && l4 + usize::from(hdr[l4 + 12] >> 4) * 4 == h
+        && hdr[l4 + 12] >> 4 >= 5;
     for (i, chunk) in data.chunks(mss).enumerate() {
-        let mut seg = f.clone();
-        seg.extend_from_slice(chunk);
-        let n = seg.len();
+        let mut seg = buffers.take(h + 4 + if split { 0 } else { chunk.len() });
+        seg.extend_from_slice(hdr);
+        let payload = if split {
+            let start = h + i * mss;
+            Some(Payload {
+                packet: shared.clone(),
+                start,
+                end: start + chunk.len(),
+            })
+        } else {
+            seg.extend_from_slice(chunk);
+            None
+        };
+        let n = h + chunk.len();
         if v4 {
             word(&mut seg, ip + 2, (n - ip) as u16);
             word(&mut seg, ip + 4, id.wrapping_add(i as u16))
-        } else if ip + 40 <= l4 {
-            word(&mut seg, ip + 4, (n - ip - 40) as u16)
         } else {
-            return;
+            word(&mut seg, ip + 4, (n - ip - 40) as u16)
         }
         if tcp {
             seg[l4 + 4..l4 + 8]
@@ -862,6 +1119,12 @@ fn process_frame(
         } else {
             word(&mut seg, l4 + 4, (n - l4) as u16)
         }
-        put(seg, true, &mut emit);
+        put(seg, payload, true, &mut emit, buffers);
     }
+    // The last delivered segment returns the backing. If no segment escaped
+    // (or no split was used), the transmitter can recycle it directly.
+    if Arc::strong_count(&shared) == 1 {
+        buffers.keep(Spare::Packet(shared));
+    }
+    Some(spare)
 }

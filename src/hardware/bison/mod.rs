@@ -15,10 +15,16 @@ pub(crate) use boot::BootImage;
 use boot::BootSpi;
 use layout::{BOOT_SPI, DDR_CTRL, NOR_SIZE, ROM_SIZE, SRAM, SRAM_SIZE, XIP};
 use ram::Ram;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
-use super::Serial;
 use super::riscv::{Blocks, Bus, Hart, Isa, StoreEffect};
+use super::{
+    Serial,
+    execution::{Class, Events, Lane, Next},
+};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -50,16 +56,18 @@ enum PowerRequest {
 }
 struct Board {
     power_request: Option<PowerRequest>,
-    mem: Ram,
+    mem: Arc<Ram>,
     boot: Arc<BootImage>,
     sram: Box<[u8]>,
     spi: BootSpi,
-    mmc: emmc::Emmc,
-    sdhci: sdhci::DwMshc,
+    slot: sdhci::Slot,
+    ddr_signal: Arc<AtomicBool>,
+    shared: bool,
+    uart_line: bool,
     ddr_ready: bool,
     uart: Uart,
     drained_input: u64,
-    aia: aia::Aia,
+    aia: Arc<aia::Fabric>,
     pcie: pcie::Pcie,
     started: Instant,
     time_offset: u64,
@@ -68,39 +76,45 @@ struct Board {
 }
 impl Board {
     fn new(
-        mem: Ram,
+        mem: Arc<Ram>,
         boot: Arc<BootImage>,
-        mmc: emmc::Emmc,
+        card: Arc<Mutex<emmc::Emmc>>,
         disk: nvme::Disk,
         ports: Ports,
+        events: Arc<Events>,
     ) -> Self {
+        let aia = aia::Fabric::new(events);
+        let ready = Arc::new(AtomicBool::new(false));
+        let slot = sdhci::Slot::new(card, mem.clone(), ready.clone(), aia.clone());
+        let pcie = pcie::Pcie::new(disk, ports, mem.clone(), ready.clone(), aia.clone());
         Self {
-            power_request: None,
             mem,
-            mmc,
-            sdhci: sdhci::DwMshc::new(),
             boot,
+            slot,
+            pcie,
+            aia,
+            ddr_signal: ready,
+            shared: false,
+            uart_line: false,
+            power_request: None,
             sram: vec![0; SRAM_SIZE].into_boxed_slice(),
             spi: BootSpi::default(),
             ddr_ready: false,
             uart: Uart::default(),
             drained_input: 0,
-            aia: aia::Aia::default(),
-            pcie: pcie::Pcie::new(disk, ports),
             started: Instant::now(),
             time_offset: 0,
             mtimecmp: u64::MAX,
             msip: false,
         }
     }
-
     fn time(&self) -> u64 {
         ((self.started.elapsed().as_nanos() / 100) as u64).wrapping_add(self.time_offset)
     }
-    fn sample(&mut self, serial: &Serial, h: &mut Hart) -> u64 {
+    fn sample(&mut self, serial: &Serial, h: &mut Hart, now: Option<Instant>) {
         let cap = self.uart.capacity();
         let was = self.uart.rx.len();
-        let sequence = serial.exchange(
+        serial.exchange(
             &mut self.uart.tx,
             &mut self.uart.rx,
             cap,
@@ -109,150 +123,154 @@ impl Board {
         if was != self.uart.rx.len() {
             self.uart.rearm_rx();
         }
-        if let Some(deadline) = self.sdhci.deadline() {
-            let now = self.time();
-            if now >= deadline {
-                let ddr = if self.ddr_ready {
-                    &mut self.mem[..]
+        let line = self.uart.iir() & 1 == 0;
+        if self.uart_line != line {
+            self.uart_line = line;
+            self.aia.wire(1, line);
+        }
+        h.devices = self.irq_lines_at(now);
+    }
+    fn irq_lines_at(&self, now: Option<Instant>) -> u64 {
+        (u64::from(self.msip) << 3)
+            | (u64::from(now.is_some_and(|now| {
+                ((now.duration_since(self.started).as_nanos() / 100) as u64)
+                    .wrapping_add(self.time_offset)
+                    >= self.mtimecmp
+            })) << 7)
+            | self.aia.pins()
+    }
+}
+// Each hart owns its execution state, not a host thread. A bounded quantum
+// returns it to the runnable queue, or WFI parks it until the next real event.
+struct Machine {
+    board: Board,
+    cpu: Hart,
+    blocks: Blocks,
+}
+impl Machine {
+    fn new(board: Board) -> Self {
+        Self {
+            board,
+            cpu: Hart::new(ROM, Isa(Isa::M | Isa::A | Isa::F | Isa::D | Isa::C)),
+            blocks: Blocks::new(),
+        }
+    }
+    fn step(&mut self, serial: &Serial) -> Next {
+        let board = &mut self.board;
+        let cpu = &mut self.cpu;
+        let until = Instant::now() + Duration::from_micros(700);
+        let mut slices = 0u8;
+        loop {
+            // Sample interrupts at every guest slice boundary as before; use
+            // the same host clock for both the timer and the scheduling budget.
+            // With no programmed guest timer, amortize host clock reads.
+            let boundary = slices & 7 == 0;
+            let now = (boundary || board.mtimecmp != u64::MAX).then(Instant::now);
+            if boundary && now.is_some_and(|t| t >= until) {
+                return Next::Ready;
+            }
+            slices = slices.wrapping_add(1);
+            board.sample(serial, cpu, now);
+            if cpu.service_interrupt() {
+                cpu.wait = false
+            }
+            if cpu.wait {
+                if cpu.pending() & cpu.csrs[0x304] != 0 {
+                    cpu.wait = false
                 } else {
-                    &mut []
-                };
-                self.sdhci
-                    .tick(&mut self.mmc, ddr, now, |a, n| h.external_store(a, n));
+                    let irq =
+                        (cpu.csrs[0x304] & 128 != 0 && board.mtimecmp != u64::MAX).then(|| {
+                            Instant::now()
+                                + Duration::from_nanos(
+                                    board
+                                        .mtimecmp
+                                        .saturating_sub(board.time())
+                                        .saturating_mul(100),
+                                )
+                        });
+                    let uart = board
+                        .uart
+                        .timeout_at
+                        .filter(|_| !board.uart_line && board.uart.ier & 1 != 0);
+                    return irq
+                        .into_iter()
+                        .chain(uart)
+                        .min()
+                        .map_or(Next::Idle, Next::At);
+                }
+            }
+            cpu.slice(board, &mut self.blocks);
+            if board.power_request.is_some() || serial.closed() {
+                return Next::Ready;
             }
         }
-        self.pcie.tick(&mut dma::Dma {
-            ram: if self.ddr_ready {
-                &mut self.mem[..]
-            } else {
-                &mut []
-            },
-            aia: &mut self.aia,
-            snoop: |a, n| h.external_store(a, n),
-        });
-        let levels = (u32::from(self.pcie.intx()) << 3)
-            | u32::from(self.uart.iir() & 1 == 0) << 1
-            | u32::from(self.sdhci.irq()) << 2;
-        self.aia.lines(levels);
-        h.devices = (u64::from(self.msip) << 3)
-            | (u64::from(self.time() >= self.mtimecmp) << 7)
-            | self.aia.pins();
-        sequence
     }
 }
 pub(super) fn start(
     image: Arc<BootImage>,
-    serial: std::sync::Arc<Serial>,
+    serial: Arc<Serial>,
     ports: Ports,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let mem = Ram::new()?;
+    events: Arc<Events>,
+) -> std::io::Result<Lane> {
     let disk = nvme::Disk::new()?;
-    std::thread::Builder::new()
-        .name("bison-hart".into())
-        .spawn(move || {
-            run(mem, image, &serial, disk, ports);
-            serial.close()
-        })
-}
-fn run(mem: Ram, boot: Arc<BootImage>, serial: &Serial, disk: nvme::Disk, ports: Ports) {
-    // Timer interrupts use real time. Linux's default per-thread timer slack
-    // coalesces short waits by tens of microseconds. Tighten only this hart's
-    // timer slack without busy-spinning or changing the virtual clock.
-    unsafe extern "C" {
-        fn prctl(option: i32, ...) -> i32;
-    }
-    unsafe {
-        prctl(29, 1usize, 0usize, 0usize, 0usize);
-    }
-
-    let mmc = emmc::Emmc::new(boot.emmc.clone());
-    let mut board = Board::new(mem, boot, mmc, disk, ports.clone());
-    loop {
-        let Some(request) = execute(&mut board, serial) else {
-            return;
+    let card = Arc::new(Mutex::new(emmc::Emmc::new(image.emmc.clone())));
+    let build = {
+        let image = image.clone();
+        let ports = ports.clone();
+        let events = events.clone();
+        let card = card.clone();
+        move || {
+            Ram::new().map(|m| {
+                Machine::new(Board::new(
+                    Arc::new(m),
+                    image.clone(),
+                    card.clone(),
+                    disk.clone(),
+                    ports.clone(),
+                    events.clone(),
+                ))
+            })
+        }
+    };
+    let mut machine = Some(build()?);
+    Ok(Lane::new(Class::Hart, &events, move || {
+        if serial.closed() {
+            return Next::Idle;
+        }
+        let Some(m) = machine.as_mut() else {
+            return Next::Idle;
         };
-        // Publish already transmitted bytes without moving more host input into
-        // the old UART. The external console endpoint survives reset.
+        let n = m.step(&serial);
+        let Some(power) = m.board.power_request.take() else {
+            return n;
+        };
         serial.exchange(
-            &mut board.uart.tx,
-            &mut board.uart.rx,
+            &mut m.board.uart.tx,
+            &mut m.board.uart.rx,
             0,
-            &mut board.drained_input,
+            &mut m.board.drained_input,
         );
-        let Board {
-            mut mem,
-            boot,
-            mut mmc,
-            pcie,
-            ..
-        } = board;
+        drop(machine.take());
         for p in &ports {
             p.powered(false)
         }
-        mmc.reset();
-        match request {
-            PowerRequest::Reboot => {
-                mem.clear();
-                for p in &ports {
-                    p.powered(true)
-                }
-                board = Board::new(mem, boot, mmc, pcie.nvme.disk, ports.clone());
+        card.lock().unwrap().reset();
+        if let PowerRequest::Reboot = power {
+            for p in &ports {
+                p.powered(true)
             }
-            PowerRequest::PowerOff => {
-                drop(mem);
-                // Keep the card (including its private writes) attached until
-                // deletion. No hart or device clocks run while power is off.
-                serial.wait_closed();
-                return;
-            }
-        }
-    }
-}
-fn execute(board: &mut Board, serial: &Serial) -> Option<PowerRequest> {
-    let mut cpu = Hart::new(ROM, Isa(Isa::M | Isa::A | Isa::F | Isa::D | Isa::C));
-    let mut blocks = Blocks::new();
-    loop {
-        if serial.closed() {
-            return None;
-        }
-        let sequence = board.sample(serial, &mut cpu);
-        if cpu.service_interrupt() {
-            cpu.wait = false;
-        }
-        if cpu.wait {
-            if cpu.pending() & cpu.csrs[0x304] != 0 {
-                cpu.wait = false;
-            } else {
-                let ns = if cpu.csrs[0x304] & 128 != 0 {
-                    board
-                        .mtimecmp
-                        .saturating_sub(board.time())
-                        .saturating_mul(100)
-                } else {
-                    u64::MAX
-                };
-                let mut until = Duration::from_nanos(ns.clamp(1, 60_000_000_000));
-                if let Some(t) = board
-                    .uart
-                    .timeout_at
-                    .and_then(|t| t.checked_duration_since(Instant::now()))
-                {
-                    until = until.min(t)
+            match build() {
+                Ok(m) => machine = Some(m),
+                Err(_) => {
+                    serial.close();
+                    return Next::Idle;
                 }
-                if let Some(t) = board.sdhci.deadline() {
-                    until = until.min(Duration::from_nanos(
-                        t.saturating_sub(board.time()).saturating_mul(100).max(1),
-                    ));
-                }
-                serial.idle(sequence, until);
-                continue;
             }
+            Next::Ready
+        } else {
+            Next::Idle
         }
-        cpu.slice(board, &mut blocks);
-        if let Some(request) = board.power_request.take() {
-            return Some(request);
-        }
-    }
+    }))
 }
 
 impl Bus for Board {
@@ -261,27 +279,43 @@ impl Bus for Board {
         supervisor: bool,
         top: bool,
         select: u64,
-        value: Option<u64>,
+        value: super::riscv::CsrOp,
     ) -> Option<u64> {
         self.aia.csr(supervisor, top, select, value)
     }
     fn external_interrupts(&self) -> u64 {
         self.aia.pins()
     }
+    fn interrupt_lines(&self) -> u64 {
+        self.irq_lines_at((self.mtimecmp != u64::MAX).then(Instant::now))
+    }
+    fn exclusive_hart(&self) -> bool {
+        !self.shared
+    }
     #[cfg(target_arch = "x86_64")]
-    fn code_page(&self, physical: u64) -> Option<&[u8; 4096]> {
-        if !self.ddr_ready {
-            return None;
+    fn monitor(&self) -> Option<&crate::hardware::reservation::Monitor> {
+        self.shared.then_some(&self.mem.monitor)
+    }
+    fn atomic_ram(&mut self, p: u64, n: u8, op: u32, val: u64, r: bool) -> Option<u64> {
+        (self.ddr_ready && p.wrapping_sub(RAM) < RAM_SIZE as u64)
+            .then(|| self.mem.atomic(p, n, op, val, r))
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn code_page(&self, p: u64, out: &mut [u8; 4096]) -> bool {
+        let Some(i) = p.checked_sub(RAM) else {
+            return false;
+        };
+        if !self.ddr_ready || i > RAM_SIZE as u64 - 4096 {
+            return false;
         }
-        let off = physical.checked_sub(RAM)? as usize;
-        self.mem.get(off..off.checked_add(4096)?)?.try_into().ok()
+        self.mem.snapshot(i as usize, out);
+        true
     }
     #[cfg(target_arch = "x86_64")]
     fn native_ram(&mut self) -> Option<(u64, u64, u64)> {
         self.ddr_ready
-            .then_some((self.mem.as_mut_ptr() as u64, RAM, RAM_SIZE as u64))
+            .then_some((self.mem.base(), RAM, RAM_SIZE as u64))
     }
-
     #[inline]
     fn fetch16(&mut self, p: u64) -> Option<u16> {
         if self.ram(p)

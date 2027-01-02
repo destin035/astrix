@@ -137,14 +137,13 @@ pub(super) fn serve(mut s: UnixStream, port: Arc<Serial>) -> io::Result<()> {
                 Ok(n) => input.send(&b[..n]),
             }
         }
-        quit.store(true, Ordering::Release);
+        input.detach_reader(&quit);
     })?;
     let mut pos = 0;
-    while !port.closed() && !done.load(Ordering::Acquire) {
-        let bytes = port.read(&mut pos);
-        if bytes.is_empty() {
-            port.wait_output(pos)
-        } else if s.write_all(&bytes).is_err() {
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = port.read_output(&mut pos, &mut buf, &done);
+        if n == 0 || s.write_all(&buf[..n]).is_err() {
             break;
         }
     }

@@ -21,23 +21,39 @@ pub(super) enum StoreEffect {
 
 // The hart is specialized for its physical bus by the Rust compiler. The ISA
 // is a property of the chip, not a user setting or a per-instruction switch.
+#[derive(Copy, Clone)]
+pub(super) enum CsrOp {
+    Read,
+    Write(u64),
+    Set(u64),
+    Clear(u64),
+}
+impl CsrOp {
+    pub fn value(self, old: u64) -> Option<u64> {
+        match self {
+            Self::Read => None,
+            Self::Write(v) => Some(v),
+            Self::Set(v) => Some(old | v),
+            Self::Clear(v) => Some(old & !v),
+        }
+    }
+}
 pub(super) trait Bus {
     fn fetch16(&mut self, pa: u64) -> Option<u16>;
     fn ram(&self, pa: u64) -> bool;
     fn load(&mut self, pa: u64, width: u8) -> Option<u64>;
     fn store(&mut self, pa: u64, width: u8, x: u64) -> Option<StoreEffect>;
     fn time(&self) -> u64;
-    fn imsic(
-        &mut self,
-        supervisor: bool,
-        top: bool,
-        select: u64,
-        value: Option<u64>,
-    ) -> Option<u64>;
+    fn imsic(&mut self, supervisor: bool, top: bool, select: u64, value: CsrOp) -> Option<u64>;
     fn external_interrupts(&self) -> u64;
+    fn interrupt_lines(&self) -> u64;
     #[cfg(target_arch = "x86_64")]
-    fn code_page(&self, _physical: u64) -> Option<&[u8; 4096]> {
-        None
+    fn monitor(&self) -> Option<&crate::hardware::reservation::Monitor>;
+    fn exclusive_hart(&self) -> bool;
+    fn atomic_ram(&mut self, p: u64, n: u8, op: u32, val: u64, reserved: bool) -> Option<u64>;
+    #[cfg(target_arch = "x86_64")]
+    fn code_page(&self, _physical: u64, _out: &mut [u8; 4096]) -> bool {
+        false
     }
     #[cfg(target_arch = "x86_64")]
     fn native_ram(&mut self) -> Option<(u64, u64, u64)> {

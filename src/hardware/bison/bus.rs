@@ -131,14 +131,11 @@ impl Board {
     #[inline]
     pub(super) fn load(&mut self, a: u64, n: u8) -> Option<u64> {
         if a.wrapping_sub(0x10020000) < 0x1000 && matches!(n, 1 | 2 | 4) {
-            return Some(
-                self.sdhci
-                    .read(&mut self.mmc, (a - 0x10020000) as u32, n as usize),
-            );
+            return Some(self.slot.read((a - 0x10020000) as u32, n as usize));
         }
         let i = a.wrapping_sub(RAM);
         if self.ddr_ready && i < RAM_SIZE as u64 {
-            return peek(&self.mem, i as usize, n);
+            return Some(self.mem.load(i as usize, n));
         }
         let rom = a.wrapping_sub(ROM);
         if rom < ROM_SIZE as u64 {
@@ -188,18 +185,13 @@ impl Board {
     #[inline]
     pub(super) fn store(&mut self, a: u64, n: u8, v: u64) -> Option<StoreEffect> {
         if a.wrapping_sub(0x10020000) < 0x1000 && matches!(n, 1 | 2 | 4) {
-            let now = self.time();
-            self.sdhci
-                .write(&mut self.mmc, (a - 0x10020000) as u32, n as usize, v, now);
+            self.shared = true;
+            self.slot.write((a - 0x10020000) as u32, n as usize, v);
             return Some(StoreEffect::Complete);
         }
         let i = a.wrapping_sub(RAM);
         if self.ddr_ready && i < RAM_SIZE as u64 {
-            let i = i as usize;
-            let b = v.to_le_bytes();
-            self.mem
-                .get_mut(i..i + n as usize)?
-                .copy_from_slice(&b[..n as usize]);
+            self.mem.store(i as usize, n, v);
             return Some(StoreEffect::Complete);
         }
         let sram = a.wrapping_sub(SRAM as u64);
@@ -217,6 +209,7 @@ impl Board {
         }
         if a == DDR_CTRL as u64 && n == 4 {
             self.ddr_ready |= v & 1 != 0;
+            self.ddr_signal.store(self.ddr_ready, Ordering::Release);
             return Some(StoreEffect::Complete);
         }
         match a {
@@ -252,7 +245,10 @@ impl Board {
                     self.mtimecmp = v
                 }
             }
-            a if pcie::Pcie::mapped(a) => self.pcie.write(a, n, v),
+            a if pcie::Pcie::mapped(a) => {
+                self.shared = true;
+                self.pcie.write(a, n, v)
+            }
             _ => return None,
         }
         Some(StoreEffect::Complete)

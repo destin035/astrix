@@ -2,35 +2,60 @@
 use super::RAM;
 use super::emmc::{Data, Emmc};
 const REFERENCE_HZ: u32 = 10_000_000;
-struct Dma<'a> {
-    ddr: &'a mut [u8],
-    written: &'a mut dyn FnMut(u64, usize),
-}
+use super::{RAM_SIZE, aia::Fabric, ram::Ram};
+use crate::hardware::execution::{Class, Events, Lane, Next};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+struct Dma<'a>(Option<&'a Ram>);
 impl Dma<'_> {
-    fn read(&self, addr: u64, out: &mut [u8]) -> bool {
-        let Some(i) = addr.checked_sub(RAM).and_then(|i| usize::try_from(i).ok()) else {
-            return false;
-        };
-        let Some(end) = i.checked_add(out.len()) else {
-            return false;
-        };
-        self.ddr.get(i..end).is_some_and(|v| {
-            out.copy_from_slice(v);
+    fn span(&self, a: u64, n: usize) -> Option<(&Ram, usize)> {
+        let i = usize::try_from(a.checked_sub(RAM)?).ok()?;
+        if i.checked_add(n)? > RAM_SIZE {
+            return None;
+        }
+        Some((self.0?, i))
+    }
+    fn read(&self, a: u64, out: &mut [u8]) -> bool {
+        self.span(a, out.len()).is_some_and(|(m, i)| {
+            m.dma_read(i, out);
             true
         })
     }
-    fn write(&mut self, addr: u64, data: &[u8]) -> bool {
-        let Some(i) = addr.checked_sub(RAM).and_then(|i| usize::try_from(i).ok()) else {
+    fn transfer(&mut self, card: &mut Emmc, x: &Transfer, a: u64, n: usize) -> bool {
+        let Some((m, i)) = self.span(a, n) else {
             return false;
         };
-        let Some(end) = i.checked_add(data.len()) else {
-            return false;
-        };
-        self.ddr.get_mut(i..end).is_some_and(|v| {
-            v.copy_from_slice(data);
-            (self.written)(addr, data.len());
+        let mut address = i;
+        // Stream media pages directly through the DMA port. Only the small
+        // SD command/EXT_CSD responses below need a scratch buffer.
+        if let (Data::Read(b), true) = (&x.data, x.read) {
+            return card.read_pages(u64::from(*b) * 512 + x.off as u64, n, |p| {
+                m.dma_write(address, p);
+                address += p.len()
+            });
+        }
+        if let (Data::Write(b), false) = (&x.data, x.read) {
+            return card.fill_pages(u64::from(*b) * 512 + x.off as u64, n, |p| {
+                m.dma_read(address, p);
+                address += p.len()
+            });
+        }
+        let mut data = vec![0; n];
+        if x.read {
+            if !card.read(&x.data, x.off, &mut data) {
+                return false;
+            }
+            m.dma_write(i, &data);
             true
-        })
+        } else {
+            m.dma_read(i, &mut data);
+            card.write(&x.data, x.off, &data)
+        }
     }
 }
 const CMD: u32 = 1;
@@ -308,7 +333,6 @@ impl DwMshc {
             return false;
         };
         let mut address = self.adma;
-        let mut buf = [0u8; 4096];
         // Bound a malformed cyclic descriptor chain; normal 32 MiB requests need <=65535 descriptors.
         for _ in 0..131072 {
             let mut d = [0; 8];
@@ -328,22 +352,11 @@ impl DwMshc {
                         self.adma_error = 7;
                         return false;
                     }
-                    let mut i = 0;
-                    while i < n {
-                        let l = buf.len().min(n - i);
-                        let a = u64::from(p) + i as u64;
-                        let ok = if x.read {
-                            card.read(&x.data, x.off, &mut buf[..l]) && bus.write(a, &buf[..l])
-                        } else {
-                            bus.read(a, &mut buf[..l]) && card.write(&x.data, x.off, &buf[..l])
-                        };
-                        if !ok {
-                            self.adma_error = 3;
-                            return false;
-                        }
-                        x.off += l;
-                        i += l;
+                    if !bus.transfer(card, x, u64::from(p), n) {
+                        self.adma_error = 3;
+                        return false;
                     }
+                    x.off += n;
                 }
                 3 => address = p,
                 _ => {
@@ -366,17 +379,8 @@ impl DwMshc {
         self.adma_error = 1;
         false
     }
-    pub fn tick(
-        &mut self,
-        card: &mut Emmc,
-        ddr: &mut [u8],
-        now: u64,
-        mut written: impl FnMut(u64, usize),
-    ) {
-        let mut bus = Dma {
-            ddr,
-            written: &mut written,
-        };
+    fn tick(&mut self, card: &mut Emmc, ddr: Option<&Ram>, now: u64) {
+        let mut bus = Dma(ddr);
         if self.move_at.is_some_and(|t| t <= now) {
             self.move_at = None;
             if self.busy {
@@ -393,7 +397,9 @@ impl DwMshc {
         if !self.pending.is_some_and(|t| t <= now) {
             return;
         }
-        self.pending = None;
+        // The data and DAT0 phases begin when the card accepts the command,
+        // not when the host scheduler happens to service its deadline.
+        let accepted = self.pending.take().unwrap();
         let cmd = (self.command >> 8) as u8 & 63;
         let rt = self.command & 3;
         if self.power & 1 == 0 || self.clock & 4 == 0 {
@@ -459,17 +465,103 @@ impl DwMshc {
                 });
                 if self.mode & 1 != 0 {
                     self.move_at = Some(
-                        now + self
-                            .ticks((block * blocks * 8 / usize::from(wired_width)) as u64 + 8),
+                        accepted
+                            + self
+                                .ticks((block * blocks * 8 / usize::from(wired_width)) as u64 + 8),
                     );
                 } else {
                     self.raise(if read { AVAIL } else { SPACE })
                 }
             } else if rt == 3 {
                 self.busy = true;
-                self.move_at = Some(now + self.ticks(8))
+                self.move_at = Some(accepted + self.ticks(8))
             }
         }
         self.raise(CMD)
+    }
+}
+
+pub(super) struct Slot {
+    _lane: Lane,
+    chip: Arc<Mutex<DwMshc>>,
+    card: Arc<Mutex<Emmc>>,
+    events: Arc<Events>,
+    since: Instant,
+    fabric: Arc<Fabric>,
+}
+impl Slot {
+    pub fn new(
+        card: Arc<Mutex<Emmc>>,
+        mem: Arc<Ram>,
+        ready: Arc<AtomicBool>,
+        fabric: Arc<Fabric>,
+    ) -> Self {
+        let chip = Arc::new(Mutex::new(DwMshc::new()));
+        let regs = chip.clone();
+        let media = card.clone();
+        let events = Arc::new(Events::default());
+        let since = Instant::now();
+        let wires = fabric.clone();
+        let lane = Lane::new(Class::Device, &events, move || {
+            let mut h = regs.lock().unwrap();
+            let now = (since.elapsed().as_nanos() / 100) as u64;
+            let prev = h.irq();
+            while h.deadline().is_some_and(|t| t <= now) {
+                h.tick(
+                    &mut media.lock().unwrap(),
+                    ready.load(Ordering::Acquire).then_some(&mem),
+                    now,
+                );
+            }
+            if h.irq() != prev {
+                wires.wire(2, h.irq());
+            }
+            h.deadline().map_or(Next::Idle, |t| {
+                Next::At(since + Duration::from_nanos(t.saturating_mul(100)))
+            })
+        });
+        Self {
+            _lane: lane,
+            chip,
+            card,
+            events,
+            since,
+            fabric,
+        }
+    }
+    pub fn read(&self, o: u32, n: usize) -> u64 {
+        let mut h = self.chip.lock().unwrap();
+        let prev = h.irq();
+        let before = h.deadline();
+        let v = h.read(&mut self.card.lock().unwrap(), o, n);
+        if prev != h.irq() {
+            self.fabric.wire(2, h.irq());
+        }
+        let changed = before != h.deadline();
+        drop(h);
+        if changed {
+            self.events.notify()
+        }
+        v
+    }
+    pub fn write(&self, o: u32, n: usize, v: u64) {
+        let mut h = self.chip.lock().unwrap();
+        let prev = h.irq();
+        let before = h.deadline();
+        h.write(
+            &mut self.card.lock().unwrap(),
+            o,
+            n,
+            v,
+            (self.since.elapsed().as_nanos() / 100) as u64,
+        );
+        if prev != h.irq() {
+            self.fabric.wire(2, h.irq());
+        }
+        let changed = before != h.deadline();
+        drop(h);
+        if changed {
+            self.events.notify();
+        }
     }
 }

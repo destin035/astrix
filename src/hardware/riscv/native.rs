@@ -16,12 +16,21 @@ pub(super) struct Page {
     tag: u64,
     bias: u64,
 }
+// A match includes the page and the low alignment bits. A zero tag is
+// valid only in slot zero, which always starts with an impossible low bit.
+fn page_tag(va: u64) -> u64 {
+    va & !4095
+}
 const EMPTY: Page = Page { tag: 0, bias: 0 };
 fn pages(translated: bool) -> Box<[Page]> {
     let len = if translated { TLB } else { 0 };
     // Page consists exclusively of integer fields. All-zero is the invalid
     // sentinel; the allocator may leave untouched pages physically unbacked.
-    unsafe { Box::<[Page]>::new_zeroed_slice(len).assume_init() }
+    let mut slots = unsafe { Box::<[Page]>::new_zeroed_slice(len).assume_init() };
+    if let Some(z) = slots.first_mut() {
+        z.tag = u64::MAX;
+    }
+    slots
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -46,6 +55,7 @@ struct Context {
     lookup: *const Entry,
     remaining: i64,
     reason: u64,
+    monitor: u64,
     reservation: u64,
     reservation_size: u64,
     fp: *mut u64,
@@ -54,7 +64,22 @@ struct Context {
     flags: u32,
     dirty: u32,
     round: u32,
+    allowed_status: u32,
+    status_ptr: *mut u64,
+    irq_mask: [u64; 2],
+    soft_irq: u64,
+    bus: *const std::ffi::c_void,
+    irq: unsafe extern "C" fn(*const Context) -> u64,
 }
+unsafe extern "C" fn irq_line<B: Bus>(ctx: *const Context) -> u64 {
+    let ctx = unsafe { &*ctx };
+    let bus = unsafe { &*ctx.bus.cast::<B>() };
+    // Only SIE can change without leaving this translation. All other
+    // CSR and privilege state was snapshotted at entry; the device wires remain live.
+    let mask = ctx.irq_mask[(unsafe { *ctx.status_ptr } as usize >> 1) & 1];
+    u64::from(mask != 0 && mask & (ctx.soft_irq | bus.interrupt_lines()) != 0)
+}
+const IRQ: i32 = std::mem::offset_of!(Context, irq) as i32;
 const X: i32 = std::mem::offset_of!(Context, x) as i32;
 const BIAS: i32 = std::mem::offset_of!(Context, ram_bias) as i32;
 const GUEST_PAGE: i32 = std::mem::offset_of!(Context, guest_page) as i32;
@@ -70,6 +95,8 @@ const RSZ: i32 = std::mem::offset_of!(Context, reservation_size) as i32;
 const FP: i32 = std::mem::offset_of!(Context, fp) as i32;
 const MXCSR: i32 = std::mem::offset_of!(Context, mxcsr) as i32;
 const SAVED: i32 = std::mem::offset_of!(Context, saved) as i32;
+const ALLOWED_STATUS: i32 = std::mem::offset_of!(Context, allowed_status) as i32;
+const STATUS_PTR: i32 = std::mem::offset_of!(Context, status_ptr) as i32;
 const ROUND: i32 = std::mem::offset_of!(Context, round) as i32;
 const FLAGS: i32 = std::mem::offset_of!(Context, flags) as i32;
 const DIRTY: i32 = std::mem::offset_of!(Context, dirty) as i32;
@@ -134,7 +161,7 @@ impl Drop for Code {
         }
     }
 }
-// Each instance owns its JIT and executes/mutates it only on its hart thread.
+// Each hart lane owns its JIT. It can migrate, but never executes concurrently.
 unsafe impl Send for Code {}
 const A: u8 = 0;
 const C: u8 = 1;
@@ -333,6 +360,18 @@ impl E {
             }
         }
     }
+    fn call_context(&mut self, target: i32) {
+        // The entry trampoline keeps six guest registers in SysV caller-save
+        // registers. Preserve those across the board callback and align RSP.
+        for r in [SI, DI, R8, R9, R10, R11, D] {
+            self.push(r);
+        }
+        self.mov(DI, CT);
+        self.mem(false, &[0xff], 2, CT, target);
+        for r in [D, R11, R10, R9, R8, DI, SI] {
+            self.pop(r);
+        }
+    }
     fn finish(&mut self, ops: i32) {
         self.alu_i(true, BUD, 5, ops)
     }
@@ -449,8 +488,9 @@ struct InstructionPage {
 struct Translations {
     code: Code,
     stub: Trampoline,
+    compiler: Compiler,
     blocks: HashMap<CodeKey, BlockState>,
-    pending: HashMap<CodeKey, Vec<usize>>,
+    pending: HashMap<CodeKey, (usize, Vec<usize>)>,
     pages: HashMap<u64, InstructionPage>,
     seen: Box<[u64]>,
     serial: u64,
@@ -471,6 +511,7 @@ pub(super) struct Outcome {
     pub pc: u64,
     pub done: usize,
     pub fallback: bool,
+    pub resample: bool,
 }
 impl Native {
     fn new(translated: bool) -> Self {
@@ -500,12 +541,17 @@ impl Native {
         for i in self.touched_write.drain(..) {
             self.write[i] = EMPTY;
         }
+        for slots in [&mut self.read, &mut self.write] {
+            if let Some(z) = slots.first_mut() {
+                z.tag = u64::MAX;
+            }
+        }
         self.epoch = epoch;
     }
     fn fence_address(&mut self, va: u64) {
         let vpn = va >> 12;
-        let tag = vpn + 1;
-        let i = tag as usize & (TLB - 1);
+        let tag = page_tag(va);
+        let i = (va >> 12) as usize & (TLB - 1);
         for cache in [&mut self.read, &mut self.write] {
             if let Some(e) = cache.get_mut(i)
                 && e.tag == tag
@@ -529,14 +575,14 @@ impl Native {
         if self.epoch != epoch || kind == 0 {
             return;
         }
-        let tag = (va >> 12) + 1;
+        let tag = page_tag(va);
         let (cache, touched) = if kind == 1 {
             (&mut self.read, &mut self.touched_read)
         } else {
             (&mut self.write, &mut self.touched_write)
         };
-        let i = tag as usize & (TLB - 1);
-        if cache[i].tag == 0 {
+        let i = (va >> 12) as usize & (TLB - 1);
+        if i != 0 && cache[i].tag == 0 {
             touched.push(i);
         }
         cache[i] = Page {
@@ -544,11 +590,11 @@ impl Native {
             bias: ptr.wrapping_sub(va),
         };
     }
-    fn run(
+    fn run<B: Bus>(
         &mut self,
         translations: &mut Translations,
         h: &mut Hart,
-        b: &mut impl Bus,
+        b: &mut B,
         decoded: &mut [super::cpu::Block],
         budget: usize,
     ) -> Option<Outcome> {
@@ -589,26 +635,33 @@ impl Native {
         } else {
             let physical = h.translate(b, pc, 0).ok()?;
             let ppn = physical >> 12;
-            let revision = if let Some(bytes) = b.code_page(physical & !4095) {
-                let page = translations
-                    .pages
-                    .entry(ppn)
-                    .or_insert_with(|| InstructionPage {
-                        image: Box::new(*bytes),
-                        checked_at: h.instruction_fence,
-                        revision: 0,
-                    });
+            let revision = if let Some(page) = translations.pages.get_mut(&ppn) {
                 if page.checked_at != h.instruction_fence {
-                    if &*page.image != bytes {
-                        page.image.copy_from_slice(bytes);
+                    let mut snapshot = [0; 4096];
+                    if b.code_page(physical & !4095, &mut snapshot)
+                        && page.image.as_ref() != &snapshot
+                    {
+                        page.image.copy_from_slice(&snapshot);
                         page.revision = page.revision.wrapping_add(1);
                     }
                     page.checked_at = h.instruction_fence;
                 }
                 page.revision
             } else {
-                // Non-DDR code uses the board's ordinary checked fetch path.
-                h.instruction_fence
+                let mut image = Box::new([0u8; 4096]);
+                if b.code_page(physical & !4095, &mut image) {
+                    translations.pages.insert(
+                        ppn,
+                        InstructionPage {
+                            image,
+                            checked_at: h.instruction_fence,
+                            revision: 0,
+                        },
+                    );
+                    0
+                } else {
+                    h.instruction_fence
+                }
             };
             // Relocatable code from a shared physical text page is independent
             // of where each process maps it. Materialize the true VA on exits,
@@ -683,6 +736,7 @@ impl Native {
             lookup: self.lookup.as_ptr(),
             remaining: budget as i64,
             reason: 0,
+            monitor: b.monitor().map_or(0, |m| m as *const _ as u64),
             reservation: h.reservation.map_or(u64::MAX, |x| x.0),
             reservation_size: h.reservation.map_or(0, |x| u64::from(x.1)),
             fp: h.fp.as_mut_ptr(),
@@ -690,6 +744,15 @@ impl Native {
             saved: 0,
             flags: 0,
             dirty: 0,
+            irq_mask: [
+                h.interrupt_mask(h.csrs[0x300] & !2),
+                h.interrupt_mask(h.csrs[0x300] | 2),
+            ],
+            soft_irq: h.csrs[0x344],
+            bus: (b as *const B).cast(),
+            irq: irq_line::<B>,
+            allowed_status: u32::from(h.mode >= 1),
+            status_ptr: h.csrs.as_mut_ptr().wrapping_add(0x300),
             round: if h.csrs[0x300] & (3 << 13) == 0 {
                 255
             } else {
@@ -718,7 +781,8 @@ impl Native {
         Some(Outcome {
             pc,
             done,
-            fallback: cx.reason != 0,
+            fallback: cx.reason == 1,
+            resample: cx.reason == 2,
         })
     }
 }
@@ -729,6 +793,7 @@ impl Translations {
         Some(Self {
             code,
             stub,
+            compiler: Compiler::default(),
             blocks: HashMap::new(),
             pending: HashMap::new(),
             pages: HashMap::new(),
@@ -751,13 +816,23 @@ impl Translations {
         } else {
             key.pc
         };
-        let mut c = Compiler::new(
+        let c = &mut self.compiler;
+        c.begin(
             start,
             h.data_translation(),
             h.isa.has(super::Isa::C),
             key.features & 2 != 0,
         );
+        let mut next = 0;
         for (index, &i) in ops.iter().enumerate() {
+            if index < next {
+                continue;
+            }
+            let group = c.memory_run(&ops[index..]);
+            if group != 0 {
+                next = index + group;
+                continue;
+            }
             // A straight-line read/modify/write may reuse a checked write
             // translation. Never assume that read permission implies write.
             let rest = &ops[index + 1..];
@@ -785,18 +860,19 @@ impl Translations {
         c.end();
         let at = self.code.append(&c.e.v);
         self.blocks.insert(key, BlockState::Code(at));
-        if let Some(p) = self.pending.remove(&key) {
-            for pos in p {
+        if let Some((first, more)) = self.pending.remove(&key) {
+            self.code.patch(first, at);
+            for pos in more {
                 self.code.patch(pos, at)
             }
         }
-        for p in c.exits {
+        for &p in &c.exits {
             self.code.patch(at + p, self.stub.exit)
         }
-        for p in c.dispatches {
+        for &p in &c.dispatches {
             self.code.patch(at + p, self.stub.dispatch)
         }
-        for (target, loc) in c.links {
+        for &(target, loc) in &c.links {
             let loc = at + loc;
             let target = CodeKey {
                 pc: (key.pc & !4095) | (target & 4095),
@@ -805,12 +881,20 @@ impl Translations {
             match self.blocks.get(&target) {
                 Some(BlockState::Code(dest)) => self.code.patch(loc, *dest),
                 Some(BlockState::Slow) => {}
-                None => self.pending.entry(target).or_default().push(loc),
+                None => match self.pending.entry(target) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert((loc, Vec::new()));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().1.push(loc)
+                    }
+                },
             }
         }
         Some(at)
     }
 }
+#[derive(Default)]
 struct Compiler {
     e: E,
     pc: u64,
@@ -830,25 +914,25 @@ struct Compiler {
     reuse_load: bool,
 }
 impl Compiler {
-    fn new(pc: u64, translated: bool, compressed: bool, relative: bool) -> Self {
-        Self {
-            e: E::default(),
-            pc,
-            start_page: pc >> 12,
-            relative,
-            done: 0,
-            terminated: false,
-            translated,
-            compressed,
-            fma: std::is_x86_feature_detected!("fma"),
-            fp_written: false,
-            exits: vec![],
-            dispatches: vec![],
-            links: vec![],
-            faults: vec![],
-            checked: None,
-            reuse_load: false,
-        }
+    // One emitter belongs to the translation cache. A block is never compiled
+    // recursively, so machine bytes and fixups can reuse their high-water marks.
+    fn begin(&mut self, pc: u64, translated: bool, compressed: bool, relative: bool) {
+        self.e.v.clear();
+        self.exits.clear();
+        self.dispatches.clear();
+        self.links.clear();
+        self.faults.clear();
+        self.pc = pc;
+        self.start_page = pc >> 12;
+        self.relative = relative;
+        self.translated = translated;
+        self.compressed = compressed;
+        self.fma = std::is_x86_feature_detected!("fma");
+        self.done = 0;
+        self.terminated = false;
+        self.fp_written = false;
+        self.checked = None;
+        self.reuse_load = false;
     }
     fn check(&mut self, cc: u8) {
         self.faults.push((self.e.j(Some(cc)), self.pc, self.done));
@@ -881,7 +965,7 @@ impl Compiler {
             self.tail(self.pc)
         }
         let mut previous = None;
-        for (at, pc, done) in std::mem::take(&mut self.faults) {
+        for &(at, pc, done) in &self.faults {
             if let Some((old_pc, old_done, stub)) = previous
                 && old_pc == pc
                 && old_done == done
@@ -1094,9 +1178,13 @@ impl Compiler {
     // side effects until alignment, physical range and permission checks pass.
     fn address(&mut self, base: u8, off: i64, n: u8, write: bool) {
         let r = self.e.get(base, A);
-        self.e.mov(A, r);
-        self.e.alu_i(true, A, 0, off as i32);
-        if n != 1 {
+        if r != A && off != 0 {
+            self.e.mem(true, &[0x8d], A, r, off as i32)
+        } else {
+            self.e.mov(A, r);
+            self.e.alu_i(true, A, 0, off as i32);
+        }
+        if !self.translated && n != 1 {
             self.e.rex(true, 0, 0, A);
             self.e.b(0xf7);
             self.e.b(0xc0);
@@ -1111,14 +1199,15 @@ impl Compiler {
             // offset + RAM host pointer (= bias + base)
             self.e.mem(true, &[0x03], A, CT, BIAS);
         } else {
-            self.e.mov(C, A);
-            self.e.shift(true, C, 5, 12);
-            self.e.alu_i(true, C, 0, 1);
-            self.e.mov(D, C);
-            self.e.alu_i(false, D, 4, (TLB - 1) as i32);
-            self.e.shift(true, D, 4, 4);
+            // A slot is 16 bytes: take the index from bits 12..28 and
+            // scale it in one shift/mask pair using the low 32 address bits.
+            self.e.rr(false, 0x89, D, A);
+            self.e.shift(false, D, 5, 8);
+            self.e.alu_i(false, D, 4, ((TLB - 1) << 4) as i32);
             self.e
                 .mem(true, &[0x03], D, CT, if write { WRITE } else { READ });
+            self.e.mov(C, A);
+            self.e.alu_i(true, C, 4, (!4095i32) | (n as i32 - 1));
             self.e.mem(true, &[0x3b], C, D, 0);
             self.check(5);
             self.e.mem(true, &[0x03], A, D, 8);
@@ -1143,6 +1232,13 @@ impl Compiler {
             self.e.mov(D, A);
             self.checked = Some(key);
         }
+        self.memory_value(i, 0, true);
+        true
+    }
+    fn memory_value(&mut self, i: Ins, displacement: i32, cancel_reservation: bool) {
+        let write = i.op == 0x23;
+        let f = i.f;
+        let n = 1 << (f & 3);
         let e = &mut self.e;
         if write {
             let r = e.get(i.b, C);
@@ -1152,13 +1248,21 @@ impl Compiler {
             if n == 1 && (4..8).contains(&r) {
                 e.b(0x40)
             }
-            e.mem(n == 8, &[if n == 1 { 0x88 } else { 0x89 }], r, A, 0);
-            e.rr(false, 0x31, C, C);
-            e.save(CT, RSZ, C);
+            e.mem(
+                n == 8,
+                &[if n == 1 { 0x88 } else { 0x89 }],
+                r,
+                A,
+                displacement,
+            );
+            if cancel_reservation {
+                e.rr(false, 0x31, C, C);
+                e.save(CT, RSZ, C);
+            }
         } else {
             let r = mapped(i.rd).unwrap_or(C);
             if n == 4 && f == 2 {
-                e.mem(true, &[0x63], r, A, 0)
+                e.mem(true, &[0x63], r, A, displacement)
             } else if n <= 2 {
                 e.mem(
                     f < 4,
@@ -1173,14 +1277,62 @@ impl Compiler {
                     ],
                     r,
                     A,
-                    0,
+                    displacement,
                 )
             } else {
-                e.mem(n == 8, &[0x8b], r, A, 0)
+                e.mem(n == 8, &[0x8b], r, A, displacement)
             }
             e.put(i.rd, r)
         }
-        true
+    }
+    // Nearby ordinary accesses with an unchanged base share one proven RAM
+    // mapping. A failed guard exits at the *first* instruction, before any
+    // effect: the normal path retains precise faults and MMIO semantics.
+    fn memory_run(&mut self, ops: &[Ins]) -> usize {
+        let first = ops[0];
+        if self.terminated || !matches!(first.op, 3 | 0x23) {
+            return 0;
+        }
+        let store = first.op == 0x23;
+        let n: u8 = 1 << (first.f & 3);
+        let mut low = first.imm as i32;
+        let mut high = low;
+        let count = ops
+            .iter()
+            .take_while(|i| {
+                let off = i.imm as i32;
+                if i.op != first.op
+                    || i.a != first.a
+                    || i.f != first.f
+                    || off.wrapping_sub(first.imm as i32) & (n as i32 - 1) != 0
+                    || !store && (i.rd == first.a && first.a != 0 || i.f > 6)
+                    || store && i.f > 3
+                {
+                    return false;
+                }
+                low = low.min(off);
+                high = high.max(off);
+                true
+            })
+            .count();
+        if count < 2 || high - low + n as i32 > 4096 {
+            return 0;
+        }
+        self.checked = None;
+        self.reuse_load = false;
+        // Validate the complete range against the guest virtual page boundary.
+        let r = self.e.get(first.a, C);
+        self.e.mem(false, &[0x8d], C, r, low);
+        self.e.alu_i(false, C, 4, 4095);
+        self.e.alu_i(false, C, 7, 4096 - (high - low) - n as i32);
+        self.check(7);
+        self.address(first.a, low as i64, n, store);
+        for (index, &i) in ops[..count].iter().enumerate() {
+            self.memory_value(i, i.imm as i32 - low, index == 0);
+            self.pc = self.pc.wrapping_add(i.len as u64);
+            self.done += 1;
+        }
+        count
     }
     fn atomic(&mut self, i: Ins) -> bool {
         let op = i.word >> 27;
@@ -1195,14 +1347,61 @@ impl Compiler {
         let n = 1 << i.f;
         self.address(i.a, 0, n, !lr);
         let e = &mut self.e;
+        const MON: i32 = std::mem::offset_of!(Context, monitor) as i32;
+        const TAG: i32 = std::mem::offset_of!(super::super::reservation::Monitor, tag) as i32;
+        // Guest address checks precede the guard: no translated side exit is
+        // possible between acquire and release. A=host address throughout.
+        let maybe = |e: &mut E| {
+            e.load(D, CT, MON);
+            e.rr(true, 0x85, D, D);
+            e.j(Some(4))
+        };
+        let locate_gate = |e: &mut E| {
+            e.mov(C, A);
+            e.shift(true, C, 5, 6);
+            e.alu_i(
+                false,
+                C,
+                4,
+                ((super::super::reservation::STRIPES - 1) << 6) as i32,
+            );
+            e.rr(true, 0x01, D, C);
+        };
+        let skip = maybe(e);
+        locate_gate(e);
+        let again = e.v.len();
+        e.imm(C, 1);
+        e.mem(false, &[0x87], C, D, 0);
+        e.rr(false, 0x85, C, C);
+        let acquired = e.j(Some(4));
+        e.v.extend([0xf3, 0x90]);
+        let retry = e.j(None);
+        e.patch(retry, again);
+        e.here(acquired);
+        e.here(skip);
+        let release = |e: &mut E| {
+            let no = maybe(e);
+            locate_gate(e);
+            e.rr(false, 0x31, C, C);
+            e.mem(false, &[0x89], C, D, 0);
+            e.here(no);
+        };
         if lr {
             e.mov(D, A);
             e.mem(true, &[0x2b], D, CT, BIAS);
             e.save(CT, RES, D);
             e.imm(D, n as u64);
             e.save(CT, RSZ, D);
+            let no = maybe(e);
+            e.load(C, CT, RES);
+            if n == 8 {
+                e.alu_i(true, C, 1, 1)
+            }
+            e.save(D, TAG, C);
+            e.here(no);
             e.mem(true, &[if n == 4 { 0x63 } else { 0x8b }], C, A, 0);
             e.put(i.rd, C);
+            release(e);
             return true;
         }
         if sc {
@@ -1213,17 +1412,31 @@ impl Compiler {
             e.load(D, CT, RSZ);
             e.alu_i(true, D, 7, n as i32);
             let failed2 = e.j(Some(5));
+            let no = maybe(e);
+            e.load(C, CT, RES);
+            if n == 8 {
+                e.alu_i(true, C, 1, 1)
+            }
+            e.mem(true, &[0x3b], C, D, TAG);
+            let failed3 = e.j(Some(5));
+            e.here(no);
             let v = e.get(i.b, C);
             e.mem(n == 8, &[0x89], v, A, 0);
             e.rr(false, 0x31, D, D);
             let done = e.j(None);
             e.here(failed1);
             e.here(failed2);
+            e.here(failed3);
             e.imm(D, 1);
             e.here(done);
             e.rr(false, 0x31, C, C);
             e.save(CT, RSZ, C);
             e.put(i.rd, D);
+            let no = maybe(e);
+            e.imm(C, u64::MAX);
+            e.save(D, TAG, C);
+            e.here(no);
+            release(e);
             return true;
         }
         e.mem(true, &[if n == 4 { 0x63 } else { 0x8b }], C, A, 0);
@@ -1255,6 +1468,7 @@ impl Compiler {
         e.put(i.rd, C);
         e.rr(false, 0x31, D, D);
         e.save(CT, RSZ, D);
+        release(e);
         true
     }
     // Moderate finite operands cannot overflow, underflow or produce NaN
@@ -1351,6 +1565,75 @@ impl Compiler {
         self.dirty_fp();
         true
     }
+    fn status(&mut self, i: Ins) -> bool {
+        // SSTATUS is an alias, not a second CSR. Only the common interrupt-
+        // enable set/clear operations are eligible for the native path.
+        let writes = i.a != 0;
+        if !matches!(i.f, 2 | 3 | 6 | 7) || (i.f >= 6 && writes && i.a != 2) {
+            return false;
+        }
+        let e = &mut self.e;
+        e.mem(false, &[0x83], 7, CT, ALLOWED_STATUS);
+        e.b(0);
+        self.check(4);
+        if i.rd != 0 {
+            self.e.mem(false, &[0x83], 7, CT, DIRTY);
+            self.e.b(0);
+            self.check(5); // Reconcile accrued FP state before observing SD.
+        }
+        if writes && i.f < 4 {
+            let val = self.e.get(i.a, A);
+            self.e.mov(A, val);
+            self.e.rex(true, 0, 0, A);
+            self.e.b(0xf7);
+            self.e.b(0xc0);
+            self.e.d(!2i32);
+            self.check(5);
+        }
+        let e = &mut self.e;
+        e.load(D, CT, STATUS_PTR);
+        if i.rd != 0 {
+            e.load(C, D, 0);
+        }
+        if writes {
+            if i.f >= 6 {
+                e.mem(true, &[0x83], if i.f == 6 { 1 } else { 4 }, D, 0);
+                e.b(if i.f == 6 { 2 } else { !2u8 });
+            } else if i.f == 2 {
+                e.mem(true, &[0x09], A, D, 0);
+            } else {
+                e.rex(true, 0, 0, A);
+                e.v.extend([0xf7, 0xd0]);
+                e.mem(true, &[0x21], A, D, 0);
+            }
+        }
+        if i.rd != 0 {
+            e.mov(A, C);
+            e.alu_i(true, A, 4, 3 << 13);
+            e.alu_i(true, A, 7, 3 << 13);
+            e.set(A, 4);
+            e.shift(true, A, 4, 63);
+            e.imm(D, super::system::SUPMASK | (3 << 32));
+            e.rr(true, 0x21, C, D);
+            e.rr(true, 0x09, C, A);
+            e.put(i.rd, C);
+        }
+        if writes {
+            // An explicit interrupt-enable CSR write requires evaluation
+            // before the next guest instruction, including newly arrived IRQs.
+            e.call_context(IRQ);
+            e.rr(true, 0x85, A, A);
+            let quiet = e.j(Some(4));
+            e.finish(self.done + 1);
+            e.imm(A, 2);
+            e.save(CT, WHY, A);
+            e.guest_pc(A, self.pc.wrapping_add(i.len as u64), self.relative);
+            self.exits.push(e.j(None));
+            e.here(quiet);
+        }
+        true
+    }
+
     fn emit(&mut self, i: Ins) -> bool {
         if self.terminated {
             return false;
@@ -1366,9 +1649,65 @@ impl Compiler {
         }
         let e = &mut self.e;
         match i.op {
-            // This bus serializes all guest memory and MMIO; an ordinary
-            // FENCE requires no host action. FENCE.I remains a hart operation.
-            0x0f if i.f == 0 => {}
+            // x86 already orders loads and ordered stores. A guest write-to-read
+            // fence must also drain the host store buffer; FENCE.I stays separate.
+            0x0f if i.f == 0 => {
+                if i.word & (5 << 24) != 0 && i.word & (10 << 20) != 0 {
+                    self.e.v.extend([0x0f, 0xae, 0xf0]);
+                }
+            }
+            0x73 if (0x140..=0x143).contains(&(i.word >> 20))
+                && matches!(i.f, 1 | 2 | 3 | 5 | 6 | 7) =>
+            {
+                self.e.mem(false, &[0x83], 7, CT, ALLOWED_STATUS);
+                self.e.b(0);
+                self.check(4);
+                let e = &mut self.e;
+                let csr = (i.word >> 20) as i32;
+                let off = (csr - 0x300) * 8;
+                e.load(D, CT, STATUS_PTR);
+                if i.rd != 0 {
+                    e.load(C, D, off);
+                }
+                if i.f & 3 == 1 || i.a != 0 {
+                    if i.f >= 4 {
+                        e.imm(A, i.a as u64);
+                    } else {
+                        let v = e.get(i.a, A);
+                        e.mov(A, v);
+                    }
+                    match i.f & 3 {
+                        1 => {
+                            if csr == 0x141 {
+                                e.alu_i(true, A, 4, -2);
+                            }
+                            e.save(D, off, A);
+                        }
+                        2 => {
+                            if csr == 0x141 {
+                                e.alu_i(true, A, 4, -2);
+                            }
+                            e.mem(true, &[0x09], A, D, off);
+                        }
+                        _ => {
+                            e.v.extend([0x48, 0xf7, 0xd0]);
+                            e.mem(true, &[0x21], A, D, off);
+                        }
+                    }
+                }
+                if i.rd != 0 {
+                    e.put(i.rd, C);
+                }
+            }
+            0x73 if i.word >> 20 == 0x100 => {
+                if !self.status(i) {
+                    self.slow();
+                    return false;
+                }
+                if self.terminated {
+                    return false;
+                }
+            }
             0x37 | 0x17 => {
                 let r = mapped(i.rd).unwrap_or(A);
                 if i.rd != 0 {

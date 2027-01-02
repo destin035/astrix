@@ -1,5 +1,8 @@
 // A point-to-point Ethernet jack. A cable survives a board reset; RX frames do not.
-use super::Serial;
+use super::{
+    execution::Events,
+    queue::{self, Receiver, Sender},
+};
 use std::{
     collections::VecDeque,
     io,
@@ -10,26 +13,156 @@ use std::{
 };
 static TOPOLOGY: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(0);
+// Metadata is an arithmetic sum of an exact byte range, not a claim that a
+// packet is valid. A consumer still validates its own headers and pseudo-header.
+#[derive(Default, Clone, Copy)]
+pub(super) struct PartialSum {
+    pub start: usize,
+    pub len: usize,
+    pub value: u32,
+}
+// TSO segments have private protocol headers and an immutable view into one
+// DMA snapshot. The sender may reuse its guest descriptors immediately.
+pub(super) struct Payload {
+    pub packet: Arc<Vec<u8>>,
+    pub start: usize,
+    pub end: usize,
+}
+impl Payload {
+    pub fn bytes(&self) -> &[u8] {
+        &self.packet[self.start..self.end]
+    }
+}
+// The last segment carries the reusable backing handle. Its producer checks
+// uniqueness before modifying it; wire drops and link changes need no rendezvous.
+pub(super) enum Spare {
+    Bytes(Vec<u8>),
+    Packet(Arc<Vec<u8>>),
+}
+pub(super) struct Frame {
+    pub bytes: Vec<u8>,
+    pub sum: PartialSum,
+    pub payload: Option<Payload>,
+}
+impl Frame {
+    pub fn len(&self) -> usize {
+        self.bytes.len() + self.payload.as_ref().map_or(0, |p| p.end - p.start)
+    }
+    pub fn return_buffers(self, mut give: impl FnMut(Spare)) {
+        give(Spare::Bytes(self.bytes));
+        if let Some(t) = self.payload
+            && t.end == t.packet.len()
+        {
+            give(Spare::Packet(t.packet));
+        }
+    }
+    pub fn flatten(&mut self) {
+        if let Some(t) = self.payload.take() {
+            self.bytes.extend_from_slice(t.bytes())
+        }
+    }
+}
+pub(super) type Frames = VecDeque<Frame>;
+struct Ends {
+    tx: Sender<Frame, 256>,
+    rx: Receiver<Frame, 256>,
+    give: Sender<Spare, 256>,
+    take: Receiver<Spare, 256>,
+    remote: Arc<Events>,
+}
+pub(super) struct Port {
+    jack: Arc<Jack>,
+    generation: u64,
+    ends: Option<Ends>,
+}
+impl Port {
+    pub fn new(jack: Arc<Jack>) -> Self {
+        Self {
+            jack,
+            generation: u64::MAX,
+            ends: None,
+        }
+    }
+    fn refresh(&mut self) {
+        let g = self.jack.generation.load(Ordering::Acquire);
+        if g != self.generation {
+            let mut pending = self.jack.attach.lock().unwrap();
+            // A newer cable can be installed while we wait for this lock.
+            self.generation = self.jack.generation.load(Ordering::Acquire);
+            self.ends = pending.take();
+        }
+    }
+    pub fn ready(&self) -> bool {
+        self.generation != self.jack.generation.load(Ordering::Acquire)
+            || self.ends.as_ref().is_some_and(|e| e.rx.ready())
+    }
+    pub fn transmit_batch(&mut self, frames: &mut Frames) {
+        self.refresh();
+        if let Some(e) = &mut self.ends
+            && e.tx.send_batch(frames) != 0
+        {
+            e.remote.notify()
+        }
+        frames.clear(); // physical FIFO overrun or disconnected wire
+    }
+    // Only empty owned storage travels back across the cable; no guest mapping
+    // or descriptor outlives its DMA. Recycling is best-effort and never wakes
+    // a peer or delays a frame when the return lane is full.
+    pub fn reclaim(&mut self, mut take: impl FnMut(Spare)) {
+        self.refresh();
+        if let Some(e) = &mut self.ends {
+            e.take.drain(256, &mut take);
+        }
+    }
+    pub fn give_back(&mut self, buffers: &mut VecDeque<Spare>) {
+        if let Some(e) = &mut self.ends {
+            e.give.send_batch(buffers);
+        }
+        buffers.clear();
+    }
+    pub fn receive_batch(&mut self, out: &mut Frames) {
+        self.refresh();
+        if let Some(e) = &mut self.ends {
+            e.rx.drain(64, |f| out.push_back(f))
+        }
+    }
+}
+impl std::ops::Deref for Port {
+    type Target = Jack;
+    fn deref(&self) -> &Jack {
+        &self.jack
+    }
+}
+impl Drop for Port {
+    fn drop(&mut self) {
+        let mut pending = self.jack.attach.lock().unwrap();
+        if self.generation == self.jack.generation.load(Ordering::Acquire) && pending.is_none() {
+            *pending = self.ends.take();
+        }
+    }
+}
 pub(crate) struct Jack {
     pub mac: [u8; 6],
-    serial: Weak<Serial>,
+    pub(super) events: Arc<Events>,
+
     peer: Mutex<Option<Weak<Jack>>>,
-    queue: Mutex<VecDeque<Vec<u8>>>,
-    pub ready: AtomicBool,
+    attach: Mutex<Option<Ends>>,
+    generation: AtomicU64,
     pub mode: AtomicU8,
     advertise: AtomicU8,
     power: AtomicBool,
 }
 impl Jack {
-    pub fn new(serial: &Arc<Serial>) -> Arc<Self> {
+    pub(super) fn new(events: Arc<Events>) -> Arc<Self> {
         // 02 is locally administered and unicast. Reserve adjacent addresses for the two LANs.
         let id = NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes();
         Arc::new(Self {
             mac: [2, id[3], id[4], id[5], id[6], id[7]],
-            serial: Arc::downgrade(serial),
+            events,
+
             peer: Mutex::default(),
-            queue: Mutex::default(),
-            ready: false.into(),
+            attach: Mutex::default(),
+            generation: 0.into(),
             mode: 0.into(),
             advertise: 0x2f.into(),
             power: true.into(),
@@ -39,41 +172,69 @@ impl Jack {
         self.peer.lock().unwrap().as_ref().and_then(Weak::upgrade)
     }
     fn wake(&self) {
-        if let Some(s) = self.serial.upgrade() {
-            s.signal()
-        }
+        self.events.notify()
     }
-    fn carrier(&self, mode: u8) {
-        if self.mode.swap(mode, Ordering::AcqRel) != mode {
-            if mode == 0 {
-                let mut q = self.queue.lock().unwrap();
-                q.clear();
-                self.ready.store(false, Ordering::Release);
-            }
-            self.wake()
-        }
+    fn install(&self, ends: Option<Ends>, mode: u8) {
+        let mut dst = self.attach.lock().unwrap();
+        *dst = ends;
+        self.mode.store(mode, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+        drop(dst);
+        self.wake()
     }
     pub fn partner(&self) -> u8 {
         self.opposite()
             .map_or(0, |p| p.advertise.load(Ordering::Acquire))
     }
-    fn refresh(&self) {
-        let common = self
-            .opposite()
-            .filter(|p| p.power.load(Ordering::Acquire) && self.power.load(Ordering::Acquire))
-            .map_or(0, |p| {
-                p.advertise.load(Ordering::Acquire) & self.advertise.load(Ordering::Acquire)
-            });
-        self.carrier(if common == 0 {
+    fn refresh_pair(&self) {
+        let Some(p) = self.opposite() else { return };
+        let common = if self.power.load(Ordering::Acquire) && p.power.load(Ordering::Acquire) {
+            self.advertise.load(Ordering::Acquire) & p.advertise.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        let mode = if common == 0 {
             0
         } else {
             8 - common.leading_zeros() as u8
-        })
-    }
-    fn refresh_pair(&self) {
-        self.refresh();
-        if let Some(p) = self.opposite() {
-            p.refresh()
+        };
+        let old = self.mode.load(Ordering::Acquire);
+        if old == mode {
+            return;
+        }
+        if mode == 0 {
+            self.install(None, 0);
+            p.install(None, 0);
+        } else if old == 0 {
+            let (ab, ba_rx) = queue::channel();
+            let (ba, ab_rx) = queue::channel();
+            let (give_a, take_b) = queue::channel();
+            let (give_b, take_a) = queue::channel();
+            self.install(
+                Some(Ends {
+                    tx: ab,
+                    give: give_a,
+                    take: take_a,
+                    rx: ab_rx,
+                    remote: p.events.clone(),
+                }),
+                mode,
+            );
+            p.install(
+                Some(Ends {
+                    tx: ba,
+                    give: give_b,
+                    take: take_b,
+                    rx: ba_rx,
+                    remote: self.events.clone(),
+                }),
+                mode,
+            );
+        } else {
+            self.mode.store(mode, Ordering::Release);
+            p.mode.store(mode, Ordering::Release);
+            self.wake();
+            p.wake()
         }
     }
     pub fn advertise(&self, modes: u8) {
@@ -98,50 +259,19 @@ impl Jack {
         }
         *a.peer.lock().unwrap() = Some(Arc::downgrade(b));
         *b.peer.lock().unwrap() = Some(Arc::downgrade(a));
-        a.refresh();
-        b.refresh();
+        a.refresh_pair();
         Ok(())
     }
     pub fn disconnect(&self) -> bool {
         let _guard = TOPOLOGY.lock().unwrap();
         let peer = self.peer.lock().unwrap().take().and_then(|w| w.upgrade());
-        self.carrier(0);
+        self.install(None, 0);
         if let Some(p) = peer {
             *p.peer.lock().unwrap() = None;
-            p.carrier(0);
+            p.install(None, 0);
             true
         } else {
             false
         }
-    }
-    pub fn transmit(&self, frame: Vec<u8>) {
-        if self.mode.load(Ordering::Acquire) != 0
-            && let Some(p) = self.opposite()
-        {
-            let mut q = p.queue.lock().unwrap();
-            if p.mode.load(Ordering::Acquire) != 0
-                && p.opposite()
-                    .is_some_and(|back| std::ptr::eq(back.as_ref(), self))
-                && q.len() < 256
-            {
-                q.push_back(frame);
-                let wake = !p.ready.swap(true, Ordering::AcqRel);
-                drop(q);
-                if wake {
-                    p.wake()
-                }
-            }
-        }
-    }
-    pub fn receive(&self) -> Option<Vec<u8>> {
-        if !self.ready.load(Ordering::Acquire) {
-            return None;
-        }
-        let mut q = self.queue.lock().unwrap();
-        let f = q.pop_front();
-        if q.is_empty() {
-            self.ready.store(false, Ordering::Release)
-        }
-        f
     }
 }

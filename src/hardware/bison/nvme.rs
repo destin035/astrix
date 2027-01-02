@@ -1,6 +1,8 @@
 // NVMe NVM controller. Queue addresses and PRPs are device DMA addresses,
 // never host pointers. SSD contents outlive controller reset but not the slot.
 use super::dma::{AccessFault, Dma};
+use crate::hardware::execution::Work;
+use std::sync::Arc;
 impl From<AccessFault> for u16 {
     fn from(_: AccessFault) -> Self {
         4
@@ -19,8 +21,9 @@ const SIZE: u64 = 64 << 30;
 const MAX_IO: usize = 128 << 10;
 const QUEUES: usize = 5; // admin plus four I/O queue pairs
 const ENTRIES: u16 = 256;
+#[derive(Clone)]
 pub(super) struct Disk {
-    file: File,
+    file: Arc<File>,
     id: [u8; 16],
 }
 impl Disk {
@@ -77,7 +80,10 @@ impl Disk {
         std::io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut id)?;
         id[6] = (id[6] & 15) | 64;
         id[8] = (id[8] & 63) | 128;
-        Ok(Self { file, id })
+        Ok(Self {
+            file: file.into(),
+            id,
+        })
     }
     fn discard(&self, offset: u64, length: u64) -> io::Result<()> {
         unsafe extern "C" {
@@ -92,10 +98,16 @@ impl Disk {
         }
     }
 }
-impl<F: FnMut(u64, usize)> Dma<'_, F> {
-    fn prps(&self, c: &[u8], len: usize) -> Result<Vec<(u64, usize)>, u16> {
+impl Dma<'_> {
+    fn prps<'a>(
+        &self,
+        c: &[u8],
+        len: usize,
+        parts: &'a mut Vec<(u64, usize)>,
+    ) -> Result<&'a [(u64, usize)], u16> {
+        parts.clear();
         if len == 0 {
-            return Ok(vec![]);
+            return Ok(parts);
         }
         if len > MAX_IO {
             return Err(2);
@@ -106,14 +118,25 @@ impl<F: FnMut(u64, usize)> Dma<'_, F> {
             return Err(2);
         }
         let n = len.min(4096 - (first as usize & 4095));
-        let mut parts = vec![(first, n)];
+        let mut span = |addr: u64, count: usize| -> Result<(), u16> {
+            self.range(addr, count)?;
+            if let Some((prev, bytes)) = parts.last_mut()
+                && *prev + *bytes as u64 == addr
+            {
+                *bytes += count;
+            } else {
+                parts.push((addr, count));
+            }
+            Ok(())
+        };
+        span(first, n)?;
         let mut left = len - n;
         if left != 0 {
             if next & (if left <= 4096 { 4095 } else { 7 }) != 0 {
                 return Err(2);
             }
             if left <= 4096 {
-                parts.push((next, left))
+                span(next, left)?
             } else {
                 // The first list can start at a qword offset; subsequent lists
                 // and data pages must start at a controller page boundary.
@@ -132,14 +155,11 @@ impl<F: FnMut(u64, usize)> Dma<'_, F> {
                         continue;
                     }
                     let n = left.min(4096);
-                    parts.push((p, n));
+                    span(p, n)?;
                     at = at.checked_add(8).ok_or(4u16)?;
                     left -= n;
                 }
             }
-        }
-        for &(a, n) in &parts {
-            self.range(a, n)?;
         }
         Ok(parts)
     }
@@ -186,8 +206,69 @@ struct Cq {
     ien: bool,
     used: u16,
 }
+#[derive(Clone, Copy)]
+struct Command {
+    sq: usize,
+    cq: usize,
+    head: u16,
+    cid: u16,
+}
+enum MediaBuffer {
+    Read(Vec<u8>),
+    Written(Vec<u8>),
+}
+type MediaResult = Result<Option<MediaBuffer>, u16>;
+enum Media {
+    Read { off: u64, data: Vec<u8> },
+    Write { off: u64, data: Vec<u8>, sync: bool },
+    Flush,
+    DisableWriteCache,
+    Discard(Vec<(u64, u64)>),
+}
+impl Media {
+    fn execute(self, disk: &Disk) -> MediaResult {
+        match self {
+            Self::Read { off, mut data } => {
+                disk.file.read_exact_at(&mut data, off).map_err(|_| 6u16)?;
+                return Ok(Some(MediaBuffer::Read(data)));
+            }
+            Self::Write { off, data, sync } => {
+                disk.file
+                    .write_all_at(&data, off)
+                    .and_then(|()| if sync { disk.file.sync_data() } else { Ok(()) })
+                    .map_err(|_| 6u16)?;
+                return Ok(Some(MediaBuffer::Written(data)));
+            }
+            Self::Flush | Self::DisableWriteCache => disk.file.sync_data(),
+            Self::Discard(ranges) => ranges
+                .into_iter()
+                .try_for_each(|(off, len)| disk.discard(off, len)),
+        }
+        .map(|_| None)
+        .map_err(|_| 6u16)
+    }
+}
+pub(super) struct Transfer {
+    op: Media,
+    disk: Disk,
+    slot: Arc<Work<MediaResult>>,
+}
+impl Transfer {
+    pub(super) fn execute(self) {
+        self.slot.perform(|| self.op.execute(&self.disk));
+    }
+}
+struct Pending {
+    command: Command,
+    disable_cache: bool,
+}
 pub(super) struct Controller {
     pub disk: Disk,
+    pub transfer: Option<Transfer>,
+    result: Arc<Work<MediaResult>>,
+    pending: Option<Pending>,
+    buffer: Vec<u8>,
+    prps: Vec<(u64, usize)>,
     cc: u32,
     csts: u32,
     aqa: u32,
@@ -200,10 +281,27 @@ pub(super) struct Controller {
     features: [u32; 16],
     aer: Option<u16>,
 }
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.quiesce();
+    }
+}
 impl Controller {
+    // Drain accepted media operations on reset, without publishing stale DMA.
+    fn quiesce(&mut self) {
+        if self.pending.take().is_some() {
+            let _ = self.result.finish();
+        }
+    }
+
     pub fn new(disk: Disk) -> Self {
         Self {
             disk,
+            transfer: None,
+            result: Arc::new(Work::default()),
+            pending: None,
+            buffer: Vec::new(),
+            prps: Vec::new(),
             cc: 0,
             csts: 0,
             aqa: 0,
@@ -225,6 +323,7 @@ impl Controller {
         f
     }
     fn reset(&mut self) {
+        self.quiesce();
         self.csts = 0;
         self.sq.fill(Sq::default());
         self.cq.fill(Cq::default());
@@ -318,24 +417,69 @@ impl Controller {
         }
     }
     pub fn has_work(&self) -> bool {
-        self.work
+        if self.pending.is_some() {
+            self.result.ready()
+        } else {
+            self.work
+        }
     }
     pub fn intx(&self) -> bool {
         self.cq
             .iter()
             .any(|c| c.ien && c.used != 0 && self.mask & (1 << c.vector) == 0)
     }
-    pub fn run<F: FnMut(u64, usize)>(
+    pub fn run(
         &mut self,
-        b: &mut Dma<'_, F>,
-        mut interrupt: impl FnMut(&mut Dma<'_, F>, u16),
+        b: &mut Dma<'_>,
+        fetch: bool,
+        mut interrupt: impl FnMut(&mut Dma<'_>, u16),
     ) {
-        if !self.work || self.csts & 3 != 1 {
+        if !self.has_work() || self.csts & 3 != 1 {
+            return;
+        }
+        if let Some(p) = self.pending.take() {
+            let result = self.result.finish().and_then(|read| {
+                match read {
+                    Some(MediaBuffer::Read(data)) => {
+                        // This controller retires one media operation before
+                        // fetching the next; its validated DMA plan stays here.
+                        let mut pos = 0;
+                        for &(a, n) in &self.prps {
+                            b.write(a, &data[pos..pos + n])?;
+                            pos += n;
+                        }
+                        self.buffer = data;
+                    }
+                    Some(MediaBuffer::Written(data)) => self.buffer = data,
+                    None => {}
+                }
+                Ok(0)
+            });
+            if result.is_ok() && p.disable_cache {
+                self.features[6] = 0
+            }
+            if !self.complete(b, &mut interrupt, p.command, result) {
+                return;
+            }
+        }
+        if !fetch {
+            self.work = self.sq.iter().any(|q| {
+                q.len != 0
+                    && q.head != q.tail
+                    && self.cq[q.cq].len >= 2
+                    && self.cq[q.cq].used < self.cq[q.cq].len - 1
+            });
             return;
         }
         self.work = false;
+        let mut budget = 32;
         for i in 0..QUEUES {
             loop {
+                if budget == 0 {
+                    self.work = true;
+                    return;
+                }
+                budget -= 1;
                 let s = self.sq[i];
                 if s.len == 0 || s.head == s.tail {
                     break;
@@ -360,45 +504,76 @@ impl Controller {
                     self.aer = Some(cid);
                     continue;
                 }
+                let command = Command {
+                    sq: i,
+                    cq: s.cq,
+                    head: next,
+                    cid,
+                };
+                let mut media = None;
                 let result = if cmd[1] & 0xc3 != 0 {
                     Err(2)
                 } else if i == 0 {
-                    self.admin(&cmd, b)
+                    self.admin(&cmd, b, &mut media)
                 } else {
-                    self.io(&cmd, b)
+                    self.io(&cmd, b, &mut media)
                 };
-                let mut complete = [0; 16];
-                let (res, status) = match result {
-                    Ok(v) => (v, 0),
-                    Err(e) => (0, e),
-                };
-                put32(&mut complete, 0, res);
-                put16(&mut complete, 8, next);
-                put16(&mut complete, 10, i as u16);
-                put16(&mut complete, 12, cid);
-                put16(&mut complete, 14, (status << 1) | u16::from(c.phase));
-                if !c
-                    .addr
-                    .checked_add(u64::from(c.tail) * 16)
-                    .is_some_and(|a| b.write(a, &complete).is_ok())
-                {
-                    self.csts |= 2;
+                if let Some(operation) = media {
+                    let disk = self.disk.clone();
+                    let disable_cache = matches!(operation, Media::DisableWriteCache);
+                    self.transfer = Some(Transfer {
+                        op: operation,
+                        disk,
+                        slot: self.result.clone(),
+                    });
+                    self.pending = Some(Pending {
+                        command,
+                        disable_cache,
+                    });
                     return;
                 }
-                let c = &mut self.cq[s.cq];
-                c.used += 1;
-                c.tail += 1;
-                if c.tail == c.len {
-                    c.tail = 0;
-                    c.phase = !c.phase
-                }
-                if c.ien {
-                    interrupt(b, c.vector)
+                if !self.complete(b, &mut interrupt, command, result) {
+                    return;
                 }
             }
         }
     }
-    fn admin<F: FnMut(u64, usize)>(&mut self, c: &[u8], b: &mut Dma<'_, F>) -> Result<u32, u16> {
+    fn complete(
+        &mut self,
+        b: &mut Dma<'_>,
+        irq: &mut impl FnMut(&mut Dma<'_>, u16),
+        cmd: Command,
+        result: Result<u32, u16>,
+    ) -> bool {
+        let c = &mut self.cq[cmd.cq];
+        let (res, status) = match result {
+            Ok(v) => (v, 0),
+            Err(e) => (0, e),
+        };
+        let mut complete = [0; 16];
+        put32(&mut complete, 0, res);
+        put16(&mut complete, 8, cmd.head);
+        put16(&mut complete, 10, cmd.sq as u16);
+        put16(&mut complete, 12, cmd.cid);
+        put16(&mut complete, 14, (status << 1) | u16::from(c.phase));
+        if !c.addr.checked_add(u64::from(c.tail) * 16).is_some_and(|a| {
+            b.write(a, &complete[..14]).is_ok() && b.write(a + 14, &complete[14..]).is_ok()
+        }) {
+            self.csts |= 2;
+            return false;
+        }
+        c.used += 1;
+        c.tail += 1;
+        if c.tail == c.len {
+            c.tail = 0;
+            c.phase = !c.phase
+        }
+        if c.ien {
+            irq(b, c.vector)
+        }
+        true
+    }
+    fn admin(&mut self, c: &[u8], b: &mut Dma<'_>, media: &mut Option<Media>) -> Result<u32, u16> {
         let w = d(c, 40);
         let par = d(c, 44);
         let ns = d(c, 4);
@@ -516,7 +691,7 @@ impl Controller {
                     _ => return Err(2),
                 };
                 let mut pos = 0;
-                for (a, n) in b.prps(c, 4096)? {
+                for &(a, n) in b.prps(c, 4096, &mut self.prps)? {
                     b.write(a, &data[pos..pos + n])?;
                     pos += n
                 }
@@ -532,7 +707,7 @@ impl Controller {
                     put16(&mut buf, 1, 300)
                 }
                 let mut pos = 0;
-                for (a, n) in b.prps(c, len)? {
+                for &(a, n) in b.prps(c, len, &mut self.prps)? {
                     b.write(a, &buf[pos..pos + n])?;
                     pos += n
                 }
@@ -558,7 +733,8 @@ impl Controller {
                             return Err(2);
                         }
                         if par == 0 && self.features[6] != 0 {
-                            self.disk.file.sync_data().map_err(|_| 6u16)?;
+                            *media = Some(Media::DisableWriteCache);
+                            return Ok(0);
                         }
                     }
                     self.features[f] = par
@@ -571,41 +747,48 @@ impl Controller {
         }
         Ok(0)
     }
-    fn io<F: FnMut(u64, usize)>(&mut self, c: &[u8], b: &mut Dma<'_, F>) -> Result<u32, u16> {
+    fn io(&mut self, c: &[u8], b: &mut Dma<'_>, media: &mut Option<Media>) -> Result<u32, u16> {
         if d(c, 4) != 1 && !(c[0] == 0 && d(c, 4) == u32::MAX) {
             return Err(0xb);
         }
         match c[0] {
-            0 => self.disk.file.sync_data().map_err(|_| 6u16)?,
+            0 => *media = Some(Media::Flush),
             1 | 2 => {
                 let lba = q(c, 40);
                 let len = ((d(c, 48) & 65535) as usize + 1) * 512;
-                let mut off = lba
+                let off = lba
                     .checked_mul(512)
                     .filter(|n| n.checked_add(len as u64).is_some_and(|e| e <= SIZE))
                     .ok_or(0x80u16)?;
-                let parts = b.prps(c, len)?;
-                for (a, n) in parts {
-                    if c[0] == 1 {
-                        self.disk.file.write_all_at(b.source(a, n)?, off)
-                    } else {
-                        self.disk.file.read_exact_at(b.destination(a, n)?, off)
+                let parts = b.prps(c, len, &mut self.prps)?;
+                if c[0] == 2 {
+                    let mut data = std::mem::take(&mut self.buffer);
+                    data.resize(len, 0);
+                    *media = Some(Media::Read { off, data });
+                } else {
+                    use crate::hardware::DmaMemory;
+                    let mut data = std::mem::take(&mut self.buffer);
+                    data.clear();
+                    data.reserve(len);
+                    for &(a, n) in parts {
+                        b.read_append(a, n, &mut data)?;
                     }
-                    .map_err(|_| 6u16)?;
-                    off += n as u64
-                }
-                if c[0] == 1 && (d(c, 48) & (1 << 30) != 0 || self.features[6] == 0) {
-                    self.disk.file.sync_data().map_err(|_| 6u16)?
+                    *media = Some(Media::Write {
+                        off,
+                        data,
+                        sync: d(c, 48) & (1 << 30) != 0 || self.features[6] == 0,
+                    });
                 }
             }
             9 => {
                 let n = (d(c, 40) as usize & 255) + 1;
                 let mut buf = vec![0; n * 16];
                 let mut pos = 0;
-                for (a, len) in b.prps(c, buf.len())? {
+                for &(a, len) in b.prps(c, buf.len(), &mut self.prps)? {
                     b.read(a, &mut buf[pos..pos + len])?;
                     pos += len
                 }
+                let mut ranges = Vec::new();
                 if d(c, 44) & 4 != 0 {
                     for range in buf.as_chunks::<16>().0 {
                         let len = u64::from(d(range, 4)) * 512;
@@ -613,8 +796,11 @@ impl Controller {
                             .checked_mul(512)
                             .filter(|n| n.checked_add(len).is_some_and(|e| e <= SIZE))
                             .ok_or(0x80u16)?;
-                        self.disk.discard(off, len).map_err(|_| 6u16)?
+                        ranges.push((off, len));
                     }
+                }
+                if !ranges.is_empty() {
+                    *media = Some(Media::Discard(ranges))
                 }
             }
             _ => return Err(1),

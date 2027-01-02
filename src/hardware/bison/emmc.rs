@@ -279,15 +279,22 @@ impl Emmc {
         Some(&self.cached[offset % BLOCK..offset % BLOCK + PAGE])
     }
     fn write_bytes(&mut self, off: u64, buf: &[u8]) -> bool {
-        if off + buf.len() as u64 > SIZE as u64 {
+        let mut pos = 0;
+        self.fill_pages(off, buf.len(), |dst| {
+            dst.copy_from_slice(&buf[pos..pos + dst.len()]);
+            pos += dst.len()
+        })
+    }
+    pub fn fill_pages(&mut self, off: u64, total: usize, mut fill: impl FnMut(&mut [u8])) -> bool {
+        if off + total as u64 > SIZE as u64 {
             return false;
         }
         let mut offset = off as usize;
-        let mut src = buf;
-        while !src.is_empty() {
+        let end = offset + total;
+        while offset < end {
             let id = (offset / PAGE) as u32;
             let pos = offset % PAGE;
-            let n = (PAGE - pos).min(src.len());
+            let n = (PAGE - pos).min(end - offset);
             if !matches!(self.dirty.get(&id), Some(Some(_))) {
                 let mut page = Box::new([0; PAGE]);
                 if pos != 0 || n != PAGE {
@@ -298,10 +305,8 @@ impl Emmc {
                 }
                 self.dirty.insert(id, Some(page));
             }
-            self.dirty.get_mut(&id).unwrap().as_mut().unwrap()[pos..pos + n]
-                .copy_from_slice(&src[..n]);
+            fill(&mut self.dirty.get_mut(&id).unwrap().as_mut().unwrap()[pos..pos + n]);
             offset += n;
-            src = &src[n..];
         }
         true
     }
@@ -321,6 +326,22 @@ impl Emmc {
             at += n;
         }
     }
+    pub fn read_pages(&mut self, mut at: u64, len: usize, mut visit: impl FnMut(&[u8])) -> bool {
+        let end = at + len as u64;
+        if end > SIZE as u64 {
+            return false;
+        }
+        while at < end {
+            let pos = (at % PAGE as u64) as usize;
+            let n = (PAGE - pos).min((end - at) as usize);
+            let Some(p) = self.page((at / PAGE as u64) as u32) else {
+                return false;
+            };
+            visit(&p[pos..pos + n]);
+            at += n as u64;
+        }
+        true
+    }
     pub fn read(&mut self, data: &Data, off: usize, out: &mut [u8]) -> bool {
         match *data {
             Data::Ext => self
@@ -335,22 +356,11 @@ impl Emmc {
                 true
             }
             Data::Read(b) => {
-                let mut at = u64::from(b) * 512 + off as u64;
-                if at + out.len() as u64 > u64::from(BLOCKS) * 512 {
-                    return false;
-                }
-                let mut dst = out;
-                while !dst.is_empty() {
-                    let n = (at % PAGE as u64) as usize;
-                    let len = (PAGE - n).min(dst.len());
-                    let Some(page) = self.page((at / PAGE as u64) as u32) else {
-                        return false;
-                    };
-                    dst[..len].copy_from_slice(&page[n..n + len]);
-                    dst = &mut dst[len..];
-                    at += len as u64;
-                }
-                true
+                let mut pos = 0;
+                self.read_pages(u64::from(b) * 512 + off as u64, out.len(), |part| {
+                    out[pos..pos + part.len()].copy_from_slice(part);
+                    pos += part.len()
+                })
             }
             _ => false,
         }

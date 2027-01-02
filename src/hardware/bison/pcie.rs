@@ -25,6 +25,7 @@ fn w16(b: &mut [u8], a: usize, v: u16) {
 fn w32(b: &mut [u8], a: usize, v: u32) {
     b[a..a + 4].copy_from_slice(&v.to_le_bytes())
 }
+#[derive(Clone)]
 struct Config {
     b: Box<[u8; 4096]>,
     mask: Box<[u8; 4096]>,
@@ -167,7 +168,7 @@ impl<const N: usize> Interrupts<N> {
             self.table[o / 16][w] = v & [!3, !0, !0, 1][w]
         }
     }
-    fn send<F: FnMut(u64, usize)>(&mut self, c: &Config, b: &mut Dma<'_, F>, i: usize) {
+    fn send(&mut self, c: &Config, b: &mut Dma<'_>, i: usize) {
         let cfg = &c.b[..];
         if cfg[MSIX + 3] & 128 != 0 {
             if i >= N {
@@ -187,7 +188,7 @@ impl<const N: usize> Interrupts<N> {
             )
         }
     }
-    fn flush<F: FnMut(u64, usize)>(&mut self, c: &Config, b: &mut Dma<'_, F>) {
+    fn flush(&mut self, c: &Config, b: &mut Dma<'_>) {
         let mut bits = self.pending;
         if c.b[MSIX + 3] & 0xc0 == 0x80 {
             while bits != 0 {
@@ -200,45 +201,298 @@ impl<const N: usize> Interrupts<N> {
         }
     }
 }
-struct Lan {
+use super::{aia::Fabric, ram::Ram};
+use crate::hardware::execution::{Class, Events, Lane, Next};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+enum Chip {
+    Net(Box<super::igb::Mac>),
+    Disk(Box<Controller>),
+}
+struct Function {
     cfg: Config,
+    bridge_master: bool,
     irq: Interrupts<10>,
-    mac: super::igb::Mac,
+    chip: Chip,
+    asserted: bool,
+}
+impl Function {
+    fn read(&mut self, bar: usize, o: usize) -> u32 {
+        match &mut self.chip {
+            Chip::Net(mac) => {
+                if bar == 0 {
+                    mac.read(o)
+                } else {
+                    self.irq.read(o)
+                }
+            }
+            Chip::Disk(n) => match o {
+                0x2000..0x2050 => self.irq.read(o - 0x2000),
+                0x3000 => self.irq.read(0x2000),
+                _ => n.read(o),
+            },
+        }
+    }
+    fn write(&mut self, bar: usize, o: usize, v: u32) {
+        match &mut self.chip {
+            Chip::Net(mac) => {
+                if bar == 0 {
+                    mac.write(o, v)
+                } else {
+                    self.irq.write(o, v)
+                }
+            }
+            Chip::Disk(n) => match o {
+                0x2000..0x2050 => self.irq.write(o - 0x2000, v),
+                0x3000..0x3008 => {}
+                _ => n.write(o, v),
+            },
+        }
+    }
+    fn run(&mut self, dma: &mut Dma<'_>, wire: u8, fetch: bool) -> Next {
+        let master = self.bridge_master && self.cfg.cmd() & 4 != 0;
+        let mut next = Next::Idle;
+        if master {
+            self.irq.flush(&self.cfg, dma);
+            match &mut self.chip {
+                Chip::Net(mac) => {
+                    if mac.work() {
+                        let mut bits = mac.tick(dma);
+                        while bits != 0 {
+                            let i = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            self.irq.send(&self.cfg, dma, i)
+                        }
+                    }
+                    if mac.work_now() {
+                        next = Next::Ready
+                    } else if let Some(t) = mac.deadline() {
+                        next = Next::At(t)
+                    }
+                }
+                Chip::Disk(n) => {
+                    if n.has_work() {
+                        n.run(dma, fetch, |d, i| self.irq.send(&self.cfg, d, i as usize));
+                    }
+                    if n.has_work() {
+                        next = Next::Ready
+                    }
+                }
+            }
+        }
+        let active = self.cfg.cmd() & 1024 == 0
+            && self.cfg.b[MSI + 2] & 1 == 0
+            && self.cfg.b[MSIX + 3] & 128 == 0
+            && match &self.chip {
+                Chip::Net(m) => m.intx(),
+                Chip::Disk(n) => n.intx(),
+            };
+        if self.asserted != active {
+            self.asserted = active;
+            dma.fabric.wire(wire, active);
+        }
+        next
+    }
+}
+#[derive(Clone, Copy)]
+struct Write {
+    bar: usize,
+    o: usize,
+    n: u8,
+    v: u64,
+}
+// The bridge owns the producer. Register reads may order/fence posted writes
+// under the per-function guard, but never run descriptor or DMA work.
+use crate::hardware::queue::{self, Receiver, Sender};
+struct Registers {
+    function: Function,
+    writes: Receiver<Write, 512>,
+}
+impl std::ops::Deref for Registers {
+    type Target = Function;
+    fn deref(&self) -> &Function {
+        &self.function
+    }
+}
+impl std::ops::DerefMut for Registers {
+    fn deref_mut(&mut self) -> &mut Function {
+        &mut self.function
+    }
+}
+struct Front {
+    state: Mutex<Registers>,
+    events: Arc<Events>,
+}
+impl Registers {
+    fn flush(&mut self) {
+        let s = &mut self.function;
+        self.writes.drain(512, |w| {
+            s.write(w.bar, w.o, w.v as u32);
+            if w.n == 8 {
+                s.write(w.bar, w.o + 4, (w.v >> 32) as u32)
+            }
+        });
+    }
+}
+struct Endpoint {
+    posted: Sender<Write, 512>,
+    cfg: Config,
+    front: Arc<Front>,
+    _lane: Lane,
+}
+impl Endpoint {
+    fn new(
+        cfg: Config,
+        chip: Chip,
+        events: Arc<Events>,
+        mem: Arc<Ram>,
+        ready: Arc<AtomicBool>,
+        fabric: Arc<Fabric>,
+        wire: u8,
+    ) -> Self {
+        let class = if matches!(chip, Chip::Disk(_)) {
+            Class::Media
+        } else {
+            Class::Device
+        };
+        let (posted, writes) = queue::channel();
+        let f = Arc::new(Front {
+            state: Mutex::new(Registers {
+                writes,
+                function: Function {
+                    cfg: cfg.clone(),
+                    bridge_master: false,
+                    irq: Interrupts::new(),
+                    chip,
+                    asserted: false,
+                },
+            }),
+            events: events.clone(),
+        });
+        let front = f.clone();
+        let lane = Lane::new(class, &events, move || {
+            let mut s = front.state.lock().unwrap();
+            s.flush();
+            let dma = || Dma {
+                ram: ready.load(Ordering::Acquire).then_some(&*mem),
+                fabric: &fabric,
+            };
+            let next = s.run(&mut dma(), wire, true);
+            // A disk lives on a shared blocking-capable lane. Keep its queue
+            // and data local; release registers before touching a host file
+            // so the hart can continue posting and reading registers.
+            if let Chip::Disk(controller) = &mut s.chip
+                && let Some(transfer) = controller.transfer.take()
+            {
+                drop(s);
+                transfer.execute();
+                // Publish DMA/CQ and the interrupt on the same media turn.
+                // Register writes may have reset or disabled this function
+                // during host I/O. Order them first, never start a new transfer
+                // while yielding the lane, and never publish a stale result.
+                let mut s = front.state.lock().unwrap();
+                s.flush();
+                return s.run(&mut dma(), wire, false);
+            }
+            next
+        });
+        Self {
+            cfg,
+            front: f,
+            posted,
+            _lane: lane,
+        }
+    }
+    fn configure(&self, bridge_master: bool, reset: bool) {
+        let mut s = self.front.state.lock().unwrap();
+        s.flush();
+        s.cfg = self.cfg.clone();
+        s.bridge_master = bridge_master;
+        if reset {
+            s.irq = Interrupts::new();
+            match &mut s.chip {
+                Chip::Net(m) => m.reset(),
+                Chip::Disk(n) => n.write(20, 0),
+            }
+        }
+        drop(s);
+        self.front.events.notify();
+    }
+    fn post(&mut self, w: Write) {
+        if self.posted.send(w).is_err() {
+            let mut s = self.front.state.lock().unwrap();
+            s.flush();
+            assert!(self.posted.send(w).is_ok());
+        }
+        self.front.events.notify()
+    }
+    fn read(&self, bar: usize, o: usize, n: u8) -> u64 {
+        let mut s = self.front.state.lock().unwrap();
+        s.flush();
+        let x = u64::from(s.read(bar, o & !3));
+        let v = if n == 8 {
+            x | (u64::from(s.read(bar, o + 4)) << 32)
+        } else {
+            (x >> ((o & 3) * 8)) & (u64::MAX >> (64 - 8 * n))
+        };
+        drop(s);
+        if bar == 0 && matches!(o, 0xc0 | 0x1580) {
+            self.front.events.notify();
+        }
+        v
+    }
 }
 pub(super) struct Pcie {
     roots: [Config; 2],
-    endpoint: Config,
-    irq: Interrupts<VECTORS>,
-    pub nvme: Controller,
-    lan: [Lan; 2],
+    functions: [Endpoint; 3],
 }
 impl Pcie {
-    pub fn new(disk: Disk, ports: super::Ports) -> Self {
+    pub fn new(
+        disk: Disk,
+        ports: super::Ports,
+        mem: Arc<Ram>,
+        ready: Arc<AtomicBool>,
+        fabric: Arc<Fabric>,
+    ) -> Self {
         let mut roots = [Config::new(true), Config::new(true)];
         w32(
             &mut roots[1].b[..],
             PCIE + 12,
-            (2 << 24) | (1 << 20) | (4 << 4) | 5,
+            (2 << 24) | (1 << 20) | (4 << 4) | 1,
         );
         w16(&mut roots[1].b[..], PCIE + 18, (4 << 4) | 1 | (1 << 13));
         w32(&mut roots[1].b[..], PCIE + 0x14, 2 << 19);
         let eeprom = super::igb::nvm(&ports);
-        let mut i = 0;
-        let lan = ports.map(|p| {
-            let f = i;
-            i += 1;
-            Lan {
-                cfg: Config::intel(f),
-                irq: Interrupts::new(),
-                mac: super::igb::Mac::new(p, eeprom.clone(), f),
-            }
+        let nve = Arc::new(Events::default());
+        let disk = Endpoint::new(
+            Config::new(false),
+            Chip::Disk(Box::new(Controller::new(disk))),
+            nve,
+            mem.clone(),
+            ready.clone(),
+            fabric.clone(),
+            3,
+        );
+        let [a, b] = std::array::from_fn(|i| {
+            Endpoint::new(
+                Config::intel(i),
+                Chip::Net(Box::new(super::igb::Mac::new(
+                    ports[i].clone(),
+                    eeprom.clone(),
+                    i,
+                ))),
+                ports[i].events.clone(),
+                mem.clone(),
+                ready.clone(),
+                fabric.clone(),
+                4 + i as u8,
+            )
         });
         Self {
             roots,
-            lan,
-            endpoint: Config::new(false),
-            irq: Interrupts::new(),
-            nvme: Controller::new(disk),
+            functions: [disk, a, b],
         }
     }
     fn cfg(&self, a: u64) -> Option<(usize, usize)> {
@@ -267,8 +521,7 @@ impl Pcie {
     fn config(&mut self, i: usize) -> &mut Config {
         match i {
             0 | 1 => &mut self.roots[i],
-            2 => &mut self.endpoint,
-            _ => &mut self.lan[i - 3].cfg,
+            _ => &mut self.functions[i - 2].cfg,
         }
     }
     fn mappings(&self, a: u64) -> Option<(usize, usize)> {
@@ -280,14 +533,14 @@ impl Pcie {
                     0
                 }
         };
-        if self.roots[0].window(a) && self.endpoint.cmd() & 2 != 0 {
-            let o = a.wrapping_sub(base(&self.endpoint, 0x10, true));
+        if self.roots[0].window(a) && self.functions[0].cfg.cmd() & 2 != 0 {
+            let o = a.wrapping_sub(base(&self.functions[0].cfg, 0x10, true));
             if o < SIZE {
                 return Some((0, o as usize));
             }
         }
         if self.roots[1].window(a) {
-            for (i, l) in self.lan.iter().enumerate() {
+            for (i, l) in self.functions[1..].iter().enumerate() {
                 if l.cfg.cmd() & 2 == 0 {
                     continue;
                 }
@@ -318,21 +571,11 @@ impl Pcie {
         let Some((k, o)) = self.mappings(a) else {
             return ones;
         };
-        let mut word = |o: usize| match k {
-            0 => match o {
-                0x2000..0x2050 => self.irq.read(o - 0x2000),
-                0x3000 => self.irq.read(0x2000),
-                _ => self.nvme.read(o),
-            },
-            1 | 3 => self.lan[(k - 1) / 2].mac.read(o),
-            _ => self.lan[(k - 1) / 2].irq.read(o),
-        };
-        let x = u64::from(word(o & !3));
-        if n == 8 {
-            x | (u64::from(word(o + 4)) << 32)
-        } else {
-            (x >> ((o & 3) * 8)) & ones
-        }
+        self.functions[if k == 0 { 0 } else { 1 + (k - 1) / 2 }].read(
+            if k == 0 { 0 } else { (k - 1) % 2 },
+            o,
+            n,
+        )
     }
     pub fn write(&mut self, a: u64, n: u8, v: u64) {
         if a.wrapping_sub(ECAM) < 0x1000_0000 {
@@ -340,74 +583,36 @@ impl Pcie {
                 let c = self.config(i);
                 let old = c.b[0x3e];
                 c.write(o, n, v);
-                if i < 2 && old & 64 == 0 && c.b[0x3e] & 64 != 0 {
-                    if i == 0 {
-                        self.endpoint = Config::new(false);
-                        self.irq = Interrupts::new();
-                        self.nvme.write(20, 0)
-                    } else {
-                        for (f, l) in self.lan.iter_mut().enumerate() {
-                            l.cfg = Config::intel(f);
-                            l.irq = Interrupts::new();
-                            l.mac.reset()
+                if i < 2 {
+                    let reset = old & 64 == 0 && c.b[0x3e] & 64 != 0;
+                    let master = c.cmd() & 4 != 0 && c.b[0x3e] & 64 == 0;
+                    for j in if i == 0 { 0..1 } else { 1..3 } {
+                        let e = &mut self.functions[j];
+                        if reset {
+                            e.cfg = if j == 0 {
+                                Config::new(false)
+                            } else {
+                                Config::intel(j - 1)
+                            }
                         }
+                        e.configure(master, reset)
                     }
+                } else {
+                    let root = &self.roots[usize::from(i != 2)];
+                    self.functions[i - 2]
+                        .configure(root.cmd() & 4 != 0 && root.b[0x3e] & 64 == 0, false);
                 }
             }
-            return;
-        }
-        let Some((k, o)) = self.mappings(a) else {
-            return;
-        };
-        if n < 4 || o & 3 != 0 {
-            return;
-        }
-        let mut word = |o: usize, v: u32| match k {
-            0 => match o {
-                0x2000..0x2050 => self.irq.write(o - 0x2000, v),
-                0x3000..0x3008 => (),
-                _ => self.nvme.write(o, v),
-            },
-            1 | 3 => self.lan[(k - 1) / 2].mac.write(o, v),
-            _ => self.lan[(k - 1) / 2].irq.write(o, v),
-        };
-        word(o, v as u32);
-        if n == 8 {
-            word(o + 4, (v >> 32) as u32)
-        }
-    }
-    pub fn intx(&self) -> bool {
-        let active =
-            |c: &Config| c.cmd() & 1024 == 0 && c.b[MSI + 2] & 1 == 0 && c.b[MSIX + 3] & 128 == 0;
-        active(&self.endpoint) && self.nvme.intx()
-            || self.lan.iter().any(|l| active(&l.cfg) && l.mac.intx())
-    }
-    pub fn tick<F: FnMut(u64, usize)>(&mut self, b: &mut Dma<'_, F>) {
-        if (self.nvme.has_work() || self.irq.pending != 0)
-            && self.endpoint.cmd() & 4 != 0
-            && self.roots[0].cmd() & 4 != 0
+        } else if let Some((k, o)) = self.mappings(a)
+            && n >= 4
+            && o & 3 == 0
         {
-            self.irq.flush(&self.endpoint, b);
-            self.nvme
-                .run(b, |b, v| self.irq.send(&self.endpoint, b, v as usize))
-        }
-        if self.roots[1].cmd() & 4 != 0 {
-            for l in &mut self.lan {
-                if l.cfg.cmd() & 4 == 0 {
-                    continue;
-                }
-                if l.irq.pending != 0 {
-                    l.irq.flush(&l.cfg, b)
-                }
-                if l.mac.work() {
-                    let mut bits = l.mac.tick(b);
-                    while bits != 0 {
-                        let i = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        l.irq.send(&l.cfg, b, i)
-                    }
-                }
-            }
+            self.functions[if k == 0 { 0 } else { 1 + (k - 1) / 2 }].post(Write {
+                bar: if k == 0 { 0 } else { (k - 1) % 2 },
+                o,
+                n,
+                v,
+            });
         }
     }
 }

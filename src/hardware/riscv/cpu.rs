@@ -148,14 +148,6 @@ impl Hart {
             pending_fence: None,
         }
     }
-    // Other bus masters can invalidate a physical LR/SC reservation.
-    pub fn external_store(&mut self, addr: u64, len: usize) {
-        if self.reservation.is_some_and(|(p, n)| {
-            addr < p.saturating_add(u64::from(n)) && p < addr.saturating_add(len as u64)
-        }) {
-            self.reservation = None;
-        }
-    }
     pub fn context_changed(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -292,6 +284,10 @@ impl Hart {
                     self.retired = self.retired.wrapping_add(out.done as u64);
                 }
                 left = left.saturating_sub(out.done);
+                if out.resample {
+                    self.devices = b.interrupt_lines();
+                    self.service_interrupt();
+                }
                 if left == 0 {
                     return;
                 }
@@ -370,7 +366,11 @@ impl Hart {
             if inhibit & 4 == 0 && explicit != 0xb02 {
                 self.retired = self.retired.wrapping_add(done)
             }
-            if self.wait || std::mem::take(&mut self.interrupt_check) {
+            if std::mem::take(&mut self.interrupt_check) {
+                self.devices = b.interrupt_lines();
+                self.service_interrupt();
+            }
+            if self.wait {
                 return;
             }
             left -= n;
@@ -515,6 +515,7 @@ impl Hart {
                 n as i32 as i64 as u64
             }
             0x0f if f <= 1 => {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 if f == 1 {
                     self.flush_i()
                 }
@@ -550,6 +551,12 @@ impl Hart {
         }
         #[cfg(target_arch = "x86_64")]
         self.remember(b, if lr { 1 } else { 2 }, va, p);
+        if !b.exclusive_hart()
+            && let Some(v) = b.atomic_ram(p, n, op, value, self.reservation == Some((p, n)))
+        {
+            self.reservation = if lr { Some((p, n)) } else { None };
+            return Ok(v);
+        }
         let old = b.load(p, n).unwrap();
         let old = if n == 4 {
             old as i32 as i64 as u64

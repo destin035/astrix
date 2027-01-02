@@ -89,14 +89,18 @@ impl Aia {
         supervisor: bool,
         topei: bool,
         select: u64,
-        v: Option<u64>,
+        v: CsrOp,
     ) -> Option<u64> {
         let file = &mut self.files[supervisor as usize];
         if !topei {
-            return file.access(select, v);
+            let old = file.access(select, None)?;
+            if let Some(new) = v.value(old) {
+                file.access(select, Some(new))?;
+            }
+            return Some(old);
         }
         let id = file.top();
-        if v.is_some() {
+        if !matches!(v, CsrOp::Read) {
             file.pending[id as usize / 64] &= !(1 << (id % 64));
         }
         Some(u64::from((id << 16) | id))
@@ -282,5 +286,70 @@ impl Aia {
             }
         }
         m
+    }
+}
+
+use crate::hardware::{execution::Events, riscv::CsrOp};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+// Wire inputs 3..5 are the individual PCI functions sharing APLIC source 3.
+pub(super) struct Fabric {
+    state: Mutex<(Aia, u32)>,
+    pins: AtomicU64,
+    hart: Arc<Events>,
+}
+impl Fabric {
+    pub fn new(hart: Arc<Events>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            pins: 0.into(),
+            hart,
+        })
+    }
+    pub fn pins(&self) -> u64 {
+        self.pins.load(Ordering::Acquire)
+    }
+    fn publish(&self, a: &Aia) {
+        let p = a.pins();
+        let old = self.pins.load(Ordering::Relaxed);
+        if p != old {
+            self.pins.store(p, Ordering::Release);
+            if p & !old != 0 {
+                self.hart.notify()
+            }
+        }
+    }
+    pub fn wire(&self, source: u8, on: bool) {
+        let mut g = self.state.lock().unwrap();
+        let bit = 1 << source;
+        if (g.1 & bit != 0) == on {
+            return;
+        }
+        g.1 = (g.1 & !bit) | (u32::from(on) << source);
+        let lines = g.1 & 6 | ((g.1 & 0x38 != 0) as u32) << 3;
+        g.0.lines(lines);
+        self.publish(&g.0);
+    }
+    pub fn csr(&self, s: bool, t: bool, c: u64, v: CsrOp) -> Option<u64> {
+        let mut g = self.state.lock().unwrap();
+        let r = g.0.csr(s, t, c, v);
+        self.publish(&g.0);
+        r
+    }
+    pub fn msi(&self, addr: u64, data: u32) -> bool {
+        let mut g = self.state.lock().unwrap();
+        let r = g.0.msi(addr, data);
+        self.publish(&g.0);
+        r
+    }
+    pub fn read(&self, d: usize, o: u64) -> u32 {
+        self.state.lock().unwrap().0.read(d, o)
+    }
+    pub fn write(&self, d: usize, o: u64, v: u32) {
+        let mut g = self.state.lock().unwrap();
+        g.0.write(d, o, v);
+        self.publish(&g.0)
     }
 }

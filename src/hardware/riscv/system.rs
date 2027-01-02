@@ -3,7 +3,7 @@ use super::{
     decode::Ins,
     *,
 };
-const SUPMASK: u64 = (1 << 1) | (1 << 5) | (1 << 8) | (3 << 13) | (1 << 18) | (1 << 19);
+pub(super) const SUPMASK: u64 = (1 << 1) | (1 << 5) | (1 << 8) | (3 << 13) | (1 << 18) | (1 << 19);
 const MMASK: u64 =
     SUPMASK | (1 << 3) | (1 << 7) | (3 << 11) | (1 << 17) | (1 << 20) | (1 << 21) | (1 << 22);
 const INTS: u64 = 0xaaa;
@@ -11,20 +11,25 @@ impl Hart {
     pub fn pending(&self) -> u64 {
         self.devices | self.csrs[0x344]
     }
+    pub(super) fn interrupt_mask(&self, s: u64) -> u64 {
+        let del = self.csrs[0x303];
+        let mask = self.csrs[0x304];
+        (if self.mode < 3 || s & 8 != 0 {
+            mask & !del
+        } else {
+            0
+        }) | (if self.mode < 1 || self.mode == 1 && s & 2 != 0 {
+            mask & del
+        } else {
+            0
+        })
+    }
     pub fn service_interrupt(&mut self) -> bool {
         let pend = self.pending() & self.csrs[0x304];
         if pend == 0 {
             return false;
         }
-        let s = self.csrs[0x300];
-        let del = self.csrs[0x303];
-        let mut enabled = 0;
-        if self.mode < 3 || s & 8 != 0 {
-            enabled |= pend & !del
-        }
-        if self.mode < 1 || self.mode == 1 && s & 2 != 0 {
-            enabled |= pend & del
-        }
+        let enabled = pend & self.interrupt_mask(self.csrs[0x300]);
         for c in [11, 3, 7, 9, 1, 5] {
             if enabled & (1 << c) != 0 {
                 self.trap(c, 0, true);
@@ -156,8 +161,6 @@ impl Hart {
                 _ => self.csrs[3],
             },
             0x150 | 0x350 => self.csrs[n],
-            0x151 | 0x351 => b.imsic(n == 0x151, false, self.csrs[n - 1], None)?,
-            0x15c | 0x35c => b.imsic(n == 0x15c, true, 0, None)?,
             0x308 => 0, // No major interrupt filtering. MVIP aliases MIP's software latches.
             0x309 => self.csrs[0x344] & 0x222,
             0xfb0 | 0xdb0 => {
@@ -259,19 +262,44 @@ impl Hart {
         let s = self.csrs[0x300];
         if i.f != 0 {
             let n = (w >> 20) as usize;
-            let old = self.read_csr(b, n).ok_or(bad)?;
             let val = if i.f & 4 == 0 {
                 self.x[i.a as usize]
             } else {
                 i.a as u64
             };
-            let new = match i.f & 3 {
-                1 => Some(val),
-                2 if i.a != 0 => Some(old | val),
-                3 if i.a != 0 => Some(old & !val),
-                2 | 3 => None,
+            let op = match i.f & 3 {
+                1 => CsrOp::Write(val),
+                2 if i.a != 0 => CsrOp::Set(val),
+                3 if i.a != 0 => CsrOp::Clear(val),
+                2 | 3 => CsrOp::Read,
                 _ => return Err(bad),
             };
+            // A claim must return the exact ID it removes; a new MSI can arrive
+            // between any two host operations. Perform the entire CSR RMW in
+            // the interrupt file's single arbitration window.
+            if matches!(n, 0x151 | 0x351 | 0x15c | 0x35c) {
+                if self.mode < (n >> 8 & 3) as u8 {
+                    return Err(bad);
+                }
+                let old = b
+                    .imsic(
+                        n < 0x300,
+                        n & 255 == 0x5c,
+                        self.csrs[if n < 0x300 { 0x150 } else { 0x350 }],
+                        op,
+                    )
+                    .ok_or(bad)?;
+                if !matches!(op, CsrOp::Read) {
+                    self.devices = (self.devices & !0xa00) | b.external_interrupts();
+                    self.interrupt_check = true;
+                }
+                if i.rd != 0 {
+                    self.x[i.rd as usize] = old
+                }
+                return Ok(next);
+            }
+            let old = self.read_csr(b, n).ok_or(bad)?;
+            let new = op.value(old);
             if let Some(mut v) = new {
                 if n >> 10 == 3 {
                     return Err(bad);
@@ -286,17 +314,6 @@ impl Hart {
                 }
                 match n {
                     0x150 | 0x350 => self.csrs[n] = v & 0x1ff,
-                    0x151 | 0x351 | 0x15c | 0x35c => {
-                        b.imsic(
-                            n < 0x300,
-                            n & 0xff == 0x5c,
-                            self.csrs[if n < 0x300 { 0x150 } else { 0x350 }],
-                            Some(v),
-                        )
-                        .ok_or(bad)?;
-                        self.devices = (self.devices & !0xa00) | b.external_interrupts();
-                        self.interrupt_check = true;
-                    }
                     _ => self.write_csr(n, v),
                 }
                 if matches!(
